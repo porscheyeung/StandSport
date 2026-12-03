@@ -1,0 +1,17 @@
+{
+  "name": "stand-sport",
+  "version": "1.0.0",
+  "private": true,
+  "description": "站立運動（StandSport）：用電腦前置鏡頭自動計算 10 款全企立運動、支援雙人對戰的體育堂網頁遊戲",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs && playwright test",
+    "test:unit": "node --test tests/*.test.mjs",
+    "test:e2e": "playwright test",
+    "start": "python3 -m http.server 4192 --bind 127.0.0.1",
+    "test:real": "node tests/real-video.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.1"
+  }
+}

@@ -1,0 +1,233 @@
+// Playwright 瀏覽器端到端測試（使用本機 ?sim 確定性時鐘，覆蓋 10 款動作、模式、雙人、重鎖、錯誤處理、隔離儲存、按鈕無 emoji 及四種視窗尺寸）
+import { test, expect } from '@playwright/test';
+
+async function driveSync(page, plans) {
+  await page.evaluate(async (plans) => {
+    const sim = await import('/tests/pose-sim.mjs');
+    const tracks = plans.map((p) => sim.timeline(p.move, p.segments, { opts: p.opts || {} }));
+    const n = Math.max(...tracks.map((t) => t.length));
+    let baseT = window.__simT ?? 0;
+    for (let i = 0; i < n; i++) {
+      const t = baseT + (i + 1) / 30;
+      const poses = tracks.map((tr) => (tr[i] ?? tr.at(-1)).lm).filter(Boolean);
+      window.__standSport.step(poses, t, 1);
+    }
+    window.__simT = baseT + n / 30;
+  }, plans);
+}
+
+const READY = [[0, 1.7], [0, 3.2]]; // 1.5s ready + 3s countdown
+const reps = (n, d = 0.4, k = 1) => Array.from({ length: n }, () => [[k, d], [k, 0.12], [0, d], [0, 0.12]]).flat();
+const alt = (pairs, l, r) => Array.from({ length: pairs }, () => [
+  [0, 0.06, l], [1, 0.35], [1, 0.1], [0, 0.35], [0, 0.1],
+  [0, 0.06, r], [1, 0.35], [1, 0.1], [0, 0.35], [0, 0.1],
+]).flat();
+const L = { cx: 0.75, s: 0.68 }, R = { cx: 0.25, s: 0.68 };
+
+async function setupGame(page, { players = 1, ex = 'squat', mode, limit, level = 'standard', names = [] } = {}) {
+  await page.goto('/?sim');
+  await page.evaluate(() => { window.__simT = 0; window.__standSport.setClock(0); });
+  await page.locator(`input[name=ex][value="${ex}"]`).check({ force: true });
+  await page.locator(`input[name=players][value="${players}"]`).check({ force: true });
+  if (mode) await page.locator(`input[name=mode][value="${mode}"]`).check({ force: true });
+  if (limit) await page.locator(`input[name=limit][value="${limit}"]`).check({ force: true });
+  await page.locator(`input[name=level][value="${level}"]`).check({ force: true });
+  if (players === 2) {
+    for (const [i, n] of names.entries()) await page.locator(`#name${i}`).fill(n);
+  }
+  await page.getByRole('button', { name: '開始運動' }).click();
+  await expect.poll(() => page.evaluate(() => window.__standSport.phase)).toBe('ready');
+}
+
+test('首頁規格：10 款動作齊全、分類切換正常、按鈕零 emoji、觸控區 ≥44px、教學示範可暫停重播', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('h1')).toHaveText('站立運動');
+  await expect(page.locator('input[name=ex]')).toHaveCount(10);
+  await expect(page.locator('#exGrid')).toContainText('站立提腿');
+  await expect(page.locator('#exGrid')).toContainText('企立交錯碰膝');
+  await expect(page.locator('#exGrid')).toContainText('紮馬撐住');
+  await expect(page.locator('#exGrid')).toContainText('金雞獨立');
+  await expect(page.locator('#exGrid')).toContainText('企立風車觸腳');
+  await expect(page.locator('#exGrid')).toContainText('側弓步');
+  await expect(page.locator('#exGrid')).toContainText('對角出拳');
+  await expect(page.locator('#exGrid')).toContainText('深蹲跳');
+
+  // 普通載入（無 ?sim）不應暴露測試注入 API
+  expect(await page.evaluate(() => typeof window.__standSport)).toBe('undefined');
+
+  // 所有按鈕不可含 emoji
+  const emojiFound = await page.evaluate(() => {
+    const re = /\p{Extended_Pictographic}/u;
+    return [...document.querySelectorAll('button')].filter((b) => re.test(b.textContent || '')).map((b) => b.textContent);
+  });
+  expect(emojiFound).toEqual([]);
+
+  // 主要操作按鈕尺寸 >= 44x44
+  for (const id of ['#startBtn', '#boardBtn', '#settingsBtn']) {
+    const box = await page.locator(id).boundingBox();
+    expect(box.height).toBeGreaterThanOrEqual(44);
+    expect(box.width).toBeGreaterThanOrEqual(44);
+  }
+
+  // 分類切換
+  await page.getByRole('tab', { name: /下肢力量/ }).click();
+  await expect(page.locator('input[name=ex]')).toHaveCount(3);
+  await page.getByRole('tab', { name: /全部/ }).click();
+  await expect(page.locator('input[name=ex]')).toHaveCount(10);
+
+  // 教學示範暫停與重播
+  await page.locator('#guideToggleBtn').click();
+  await expect(page.locator('#guideToggleBtn')).toHaveText('播放示範');
+  await page.locator('#guideReplayBtn').click();
+  await expect(page.locator('#guideToggleBtn')).toHaveText('暫停示範');
+});
+
+const SOLO_REPS = [
+  ['squat', 'squat', () => reps(3), 3],
+  ['jack', 'jack', () => reps(3), 3],
+  ['knees', 'kneeL', () => alt(2, 'kneeL', 'kneeR'), 4],
+  ['cross_crunch', 'crossCrunchL', () => alt(2, 'crossCrunchL', 'crossCrunchR'), 4],
+  ['windmill', 'windmillL', () => alt(2, 'windmillL', 'windmillR'), 4],
+  ['side_lunge', 'sideLungeL', () => alt(2, 'sideLungeL', 'sideLungeR'), 4],
+  ['cross_punch', 'crossPunchL', () => alt(2, 'crossPunchL', 'crossPunchR'), 4],
+];
+
+for (const [ex, move, seqFn, expected] of SOLO_REPS) {
+  test(`單人自由練習：${ex} 正確計分 ${expected} 下並入榜`, async ({ page }) => {
+    await setupGame(page, { ex, mode: 'free', names: ['測試員'] });
+    await driveSync(page, [{ move, segments: [...READY, ...seqFn(), [0, 0.2]] }]);
+    expect(await page.evaluate(() => window.__standSport.scores)).toEqual([expected]);
+    await page.locator('#finishBtn').click();
+    await expect(page.locator('#result')).toBeVisible();
+    await expect(page.locator('#resultPlayers .s')).toContainText(String(expected));
+  });
+}
+
+test('深蹲跳：完整 2 下落地企穩先加分', async ({ page }) => {
+  await setupGame(page, { ex: 'squat_jump', mode: 'free' });
+  await driveSync(page, [{ move: 'squatJump', segments: READY }]);
+  await page.evaluate(async () => {
+    const sim = await import('/tests/pose-sim.mjs');
+    let t = window.__simT;
+    const step = (lm) => { t += 1 / 30; window.__standSport.step([lm], t, 1); };
+    for (let r = 0; r < 2; r++) {
+      for (let i = 1; i <= 12; i++) step(sim.squatJumpPose(i / 12));
+      for (let i = 0; i < 3; i++) step(sim.squatJumpPose(1));
+      for (let i = 1; i <= 10; i++) step(sim.squatJumpPose(1 + i / 10));
+      for (let i = 0; i < 4; i++) step(sim.squatJumpPose(2));
+      for (let i = 1; i <= 8; i++) step(sim.squatJumpPose(2 + i / 8));
+      for (let i = 0; i < 8; i++) step(sim.squatJumpPose(3));
+    }
+    window.__simT = t;
+  });
+  expect(await page.evaluate(() => window.__standSport.scores)).toEqual([2]);
+});
+
+test('紮馬撐住＆金雞獨立：倒數挑戰達標自動完成', async ({ page }) => {
+  for (const [ex, move] of [['squat_hold', 'squatHold'], ['single_leg_balance', 'balanceL']]) {
+    await setupGame(page, { ex, mode: 'countdown_hold', limit: 10 });
+    await driveSync(page, [{ move, segments: [...READY, [1, 0.1], [1, 10.6]] }]);
+    await expect(page.locator('#result')).toBeVisible();
+    await expect(page.locator('#resultTitle')).toContainText('達標');
+  }
+});
+
+test('雙人對戰：左 5 右 3 準確分區，旁觀者唔計；目標賽同幀達標判平手', async ({ page }) => {
+  await setupGame(page, { players: 2, ex: 'squat', mode: 'free', names: ['大文', '小芬'] });
+  await driveSync(page, [
+    { move: 'squat', segments: [...READY, ...reps(5, 0.35), [0, 0.3]], opts: L },
+    { move: 'squat', segments: [...READY, ...reps(3, 0.65), [0, 0.3]], opts: R },
+    { move: 'squat', segments: [...READY, ...reps(6, 0.3), [0, 0.3]], opts: { cx: 0.51, s: 0.34, floor: 0.62 } },
+  ]);
+  expect(await page.evaluate(() => window.__standSport.scores)).toEqual([5, 3]);
+  await page.screenshot({ path: 'test-results/play-2p.png' });
+
+  // 雙人目標賽同時達標 -> 平手
+  await setupGame(page, { players: 2, ex: 'squat', mode: 'target', limit: 10, names: ['甲', '乙'] });
+  await driveSync(page, [
+    { move: 'squat', segments: [...READY, ...reps(10, 0.35), [0, 0.2]], opts: L },
+    { move: 'squat', segments: [...READY, ...reps(10, 0.35), [0, 0.2]], opts: R },
+  ]);
+  await expect(page.locator('#result')).toBeVisible();
+  await expect(page.locator('#resultTitle')).toContainText('平手');
+});
+
+test('鎖定離開不轉追旁人；點擊畫面重鎖後須校準再計分', async ({ page }) => {
+  await setupGame(page, { ex: 'squat', mode: 'free' });
+  const by = { cx: 0.22, s: 0.68 };
+  await driveSync(page, [
+    { move: 'squat', segments: [...READY, ...reps(1), [0, 0.2], [null, 2.2]] },
+    { move: 'squat', segments: [[0, 6.4], ...reps(2, 0.35)], opts: by },
+  ]);
+  expect(await page.evaluate(() => window.__standSport.scores)).toEqual([1]);
+  await expect(page.locator('#toast0')).toContainText('鎖定嘅人走咗');
+  // 旁人位於未鏡像 x=0.22 -> 鏡像畫面約 78%
+  const box = await page.locator('#overlay').boundingBox();
+  await page.mouse.click(box.x + box.width * 0.78, box.y + box.height * 0.58);
+  await driveSync(page, [{ move: 'squat', segments: [[0, 0.7], ...reps(2), [0, 0.2]], opts: by }]);
+  expect(await page.evaluate(() => window.__standSport.scores)).toEqual([3]);
+});
+
+test('暫停凍結計數、Esc 返回、儲存隔離不破壞舊版 sport-arena: 資料', async ({ page }) => {
+  await page.goto('/?sim');
+  await page.evaluate(() => {
+    localStorage.setItem('sport-arena:board', JSON.stringify({ old: 123 }));
+  });
+  await setupGame(page, { ex: 'squat', mode: 'free' });
+  await driveSync(page, [{ move: 'squat', segments: [...READY, ...reps(1), [0, 0.2]] }]);
+  await page.keyboard.press('Space');
+  await expect(page.locator('#pausedLayer')).toBeVisible();
+  await driveSync(page, [{ move: 'squat', segments: [...reps(2), [0, 0.2]] }]);
+  expect(await page.evaluate(() => window.__standSport.scores)).toEqual([1]);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#home')).toBeVisible();
+  await page.locator('#boardBtn').click();
+  await page.locator('#boardClearAll').click();
+  const preserved = await page.evaluate(() => localStorage.getItem('sport-arena:board'));
+  expect(preserved).toBe(JSON.stringify({ old: 123 }));
+});
+
+test('鏡頭錯誤處理：權限拒絕／找不到鏡頭／被佔用皆有清楚提示與再試按鈕', async ({ page }) => {
+  for (const [err, title] of [
+    ['NotAllowedError', '鏡頭權限被拒絕'],
+    ['NotFoundError', '搵唔到鏡頭'],
+    ['NotReadableError', '鏡頭被其他程式佔用'],
+  ]) {
+    await page.addInitScript((name) => {
+      navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException('mock', name));
+    }, err);
+    await page.goto('/');
+    await page.getByRole('button', { name: '開始運動' }).click();
+    await expect(page.locator('#msgTitle')).toHaveText(title, { timeout: 20000 });
+    await expect(page.getByRole('button', { name: '再試' })).toBeVisible();
+  }
+});
+
+test('四種視窗尺寸版面（1440x900、1366x768、390x844、320x640、844x390）：無橫向溢出、比分不遮蓋', async ({ page }) => {
+  const sizes = [
+    ['desktop-1440', 1440, 900],
+    ['desktop-1366', 1366, 768],
+    ['mobile-390', 390, 844],
+    ['mobile-320', 320, 640],
+    ['landscape-844', 844, 390],
+  ];
+  for (const [tag, width, height] of sizes) {
+    await page.setViewportSize({ width, height });
+    await page.goto('/?sim');
+    const overflowHome = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+    expect(overflowHome, `${tag} home overflow`).toBe(false);
+    await page.screenshot({ path: `test-results/home-${tag}.png`, fullPage: true });
+
+    await setupGame(page, { players: 2, ex: 'squat', mode: 'free' });
+    await driveSync(page, [
+      { move: 'squat', segments: [...READY, ...reps(1), [0, 0.2]], opts: L },
+      { move: 'squat', segments: [...READY, ...reps(1), [0, 0.2]], opts: R },
+    ]);
+    const overflowPlay = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+    expect(overflowPlay, `${tag} play overflow`).toBe(false);
+    const a = await page.locator('#pp0').boundingBox();
+    const b = await page.locator('#pp1').boundingBox();
+    expect(a.x + a.width).toBeLessThanOrEqual(b.x + 2);
+    await page.screenshot({ path: `test-results/play-${tag}.png` });
+  }
+});

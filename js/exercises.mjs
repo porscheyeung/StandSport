@@ -1,0 +1,767 @@
+import { THRESHOLDS as T, CONFIG } from './config.mjs';
+import {
+  LM, SIDES, SIDE_LIST, angle, clamp, dist, dist3, distToSegment,
+  footTarget, footTarget3, incline, makeFrame, mid, mid3, seen, sideAvg, sidePt,
+} from './geometry.mjs';
+import { createBaseline, footAir, footAnkleLift, footDrift, sampleStanding } from './calibration.mjs';
+
+const no = (hint, extra = {}) => ({
+  ok: false, valid: false, hint, ch: [], ready: false, holding: false, knownBad: false, ...extra,
+});
+
+function centers(f) {
+  return {
+    sh: sidePt(f, 'shoulder'),
+    hip: sidePt(f, 'hip'),
+    knee: sidePt(f, 'knee'),
+    ankle: sidePt(f, 'ankle'),
+  };
+}
+
+function standingFraming(f, { both = false, arms = false, elbows = false } = {}) {
+  const ok = (l, r) => (both ? seen(f, l) && seen(f, r) : seen(f, l) || seen(f, r));
+  const missing = [];
+  if (!seen(f, LM.nose) && !ok(LM.lShoulder, LM.rShoulder)) missing.push('頭');
+  if (!ok(LM.lShoulder, LM.rShoulder)) missing.push('膊頭');
+  if (elbows && !(seen(f, LM.lElbow, 0.45) && seen(f, LM.rElbow, 0.45))) missing.push('手踭');
+  if (arms && !(f.p[LM.lWrist].v >= 0.35 && f.p[LM.rWrist].v >= 0.35)) missing.push('雙手');
+  if (!ok(LM.lHip, LM.rHip)) missing.push('髖部');
+  if (!ok(LM.lKnee, LM.rKnee)) missing.push('膝頭');
+  if (!ok(LM.lAnkle, LM.rAnkle)) missing.push('腳踝');
+  if (missing.length >= 4) return '睇唔到你，請企入鏡頭範圍';
+  if (missing.includes('腳踝') || missing.includes('膝頭')) return `請行後少少，等全身入鏡（睇唔到${missing.join('、')}）`;
+  if (missing.includes('頭')) return '睇唔到頭，請行後少少';
+  if (missing.length) return `睇唔到${missing.join('、')}，請調整站位`;
+  return null;
+}
+
+function standingSize(f) {
+  const h = sidePt(f, 'ankle').y - Math.min(f.p[LM.nose].y, sidePt(f, 'shoulder').y);
+  if (h > 0.97) return '太近，請行後少少';
+  if (h < 0.28) return '太遠，請行近少少';
+  return null;
+}
+
+const kneeAngle2 = (f) => sideAvg(f, (s) => angle(f.p[s.hip], f.p[s.knee], f.p[s.ankle]), ['hip', 'knee', 'ankle']);
+const kneeAngle3 = (f) => (f.w ? sideAvg(f, (s) => angle(f.w[s.hip], f.w[s.knee], f.w[s.ankle]), ['hip', 'knee', 'ankle']) : null);
+const sideKnee2 = (f, s) => angle(f.p[s.hip], f.p[s.knee], f.p[s.ankle]);
+const sideKnee3 = (f, s) => (f.w ? angle(f.w[s.hip], f.w[s.knee], f.w[s.ankle]) : null);
+const elbowAngle = (f, s) => angle(f.p[s.shoulder], f.p[s.elbow], f.p[s.wrist]);
+const leanAngle = (c) => 90 - incline(c.hip, c.sh);
+const upright = (c, maxLean = 25) => c.sh.y < c.hip.y && c.hip.y < c.ankle.y && leanAngle(c) <= maxLean;
+
+function frontFactor(f, c) {
+  const torso = Math.hypot(c.sh.x - c.hip.x, c.sh.y - c.hip.y) || 1e-6;
+  return clamp((Math.abs(f.p[LM.lShoulder].x - f.p[LM.rShoulder].x) / torso - 0.25) / 0.25, 0, 1);
+}
+
+function effectiveSideKnee(f, c, s, offset = 12) {
+  const k2 = sideKnee2(f, s);
+  const k3 = sideKnee3(f, s);
+  const front = frontFactor(f, c);
+  if (k3 == null) return k2;
+  const kFront = Math.max(0, k3 - offset);
+  return front * kFront + (1 - front) * k2;
+}
+
+function getTorsoRef(f, base, c) {
+  const t2 = base.torso || Math.hypot(c.sh.x - c.hip.x, c.sh.y - c.hip.y) || 0.2;
+  const t3 = base.torso3 || (f.w ? dist3(mid3(f.w[LM.lShoulder], f.w[LM.rShoulder]), mid3(f.w[LM.lHip], f.w[LM.rHip])) : null);
+  return { t2, t3 };
+}
+
+function estimateFootAir(lf, base, sideIdx) {
+  const a = footAir(lf, base, sideIdx);
+  if (a !== null) return a;
+  const s = SIDE_LIST[sideIdx], opp = SIDE_LIST[1 - sideIdx];
+  const leg = base.leg || Math.max(0.15, Math.abs(lf.p[opp.ankle].y - lf.p[opp.hip].y));
+  return (lf.p[opp.ankle].y - lf.p[s.ankle].y) / leg;
+}
+
+export const EXERCISES = {
+  squat: {
+    id: 'squat', name: '深蹲', en: 'Squat', category: 'lower',
+    kind: 'reps', strategy: 'single', unit: '下', channels: 1,
+    view: '正面、斜面或側面企立',
+    readyText: '企直，雙腳貼地、全身入鏡',
+    setup: '面向鏡頭或微側身企直，由頭到腳都要入鏡。',
+    rule: '雙腳保持貼地，屈膝蹲低到大腿接近水平，再完全企直先計一下。',
+    shallow: '屈膝蹲低少少',
+    guideSteps: ['雙腳約膊闊貼地企直', '屈膝向後坐低，上身保持挺直', '完全企直返原位計一下'],
+    measure(f, base, level, lf = f) {
+      const th = T.squat[level], g = T.squat;
+      const miss = standingFraming(f);
+      if (miss) return no(miss);
+      const c = centers(f);
+      const k2 = kneeAngle2(f), k3 = kneeAngle3(f);
+      const straight = k2 >= g.straightKnee && upright(c, 25);
+
+      const lifts = [0, 1].map((j) => footAnkleLift(lf, base, j));
+      const lifted = Math.max(...lifts) > g.maxFootLift;
+      base.footLiftFrames = lifted ? (base.footLiftFrames ?? 0) + 1 : 0;
+      if (lifted) {
+        const msg = '雙腳貼地，企直再試一次';
+        return {
+          ok: true, valid: true, ch: [{ p: 0, rest: false }], ready: false,
+          hint: msg, tip: msg,
+          cancelRep: base.footLiftFrames >= g.footLiftFrames ? msg : null,
+          dbg: { '左腳離地%': lifts[0] * 100, '右腳離地%': lifts[1] * 100 },
+        };
+      }
+
+      if (straight) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+      const drop = base.leg ? (c.hip.y - base.hipY) / base.leg : 0;
+      const front = frontFactor(f, c);
+      const sSide = Math.max(0, 170 - k2) / (170 - th.knee);
+      const sFront = k3 == null ? sSide : Math.max(0, 165 - k3) / (165 - (th.knee + g.knee3Offset));
+      const sKnee = front * sFront + (1 - front) * sSide;
+      const sDrop = Math.max(0, drop) / th.hipDrop;
+      const p = Math.min(sDrop, sKnee / g.kneeLeniency);
+      const rest = k2 >= g.restKnee && drop <= Math.min(g.restDrop, 0.5 * th.hipDrop) && upright(c, 32);
+      const ln = leanAngle(c);
+      const fault = !rest && ln > g.leanMax ? '唔好彎腰，要屈膝蹲低、挺直上身' : null;
+      const sizeMsg = standingSize(f);
+      return {
+        ok: true, valid: true,
+        ch: [{ p, rest }],
+        ready: straight && !sizeMsg,
+        hint: sizeMsg || (straight ? null : '請企直'),
+        fault,
+        effort: Math.max(sDrop, sKnee),
+        dbg: { 膝角2D: k2, 膝角3D: k3 ?? 0, '髖降%': drop * 100, 前傾: ln, '正面%': front * 100 },
+      };
+    },
+  },
+
+  jack: {
+    id: 'jack', name: '開合跳', en: 'Jumping Jack', category: 'cardio',
+    kind: 'reps', strategy: 'single', unit: '下', channels: 1,
+    view: '正面企立，頭頂留空位',
+    readyText: '企直，雙手垂低、雙腳合埋',
+    setup: '面向鏡頭企直，預留頭頂舉手空間。',
+    rule: '雙手一齊舉高過頭、雙腳一齊打開，再手放低、雙腳合返埋先計一下。',
+    shallow: '雙手一齊舉高，雙腳一齊打開',
+    guideSteps: ['雙手垂低、雙腳合埋企直', '跳起同時雙手舉過頭、雙腳打開', '跳返雙腳合埋、手放低計一下'],
+    measure(f, base, level, lf = f) {
+      const th = T.jack[level], g = T.jack;
+      const miss = standingFraming(f, { both: true, arms: true });
+      if (miss) return no(miss);
+      const c = centers(f), P = f.p;
+      const armL = angle(P[LM.lHip], P[LM.lShoulder], P[LM.lWrist]);
+      const armR = angle(P[LM.rHip], P[LM.rShoulder], P[LM.rWrist]);
+      const armAvg = (armL + armR) / 2;
+      const armMin = Math.min(armL, armR);
+      const leg = angle(P[LM.lAnkle], c.hip, P[LM.rAnkle]);
+
+      const rest = armL <= g.restArm && armR <= g.restArm && leg <= g.restLeg;
+      const stand = rest && upright(c, 25) && kneeAngle2(f) >= 160;
+      if (stand) {
+        sampleStanding(f, base, { slow: base.samples.length >= 25 });
+        base.jackRest = { l: lf.p[LM.lAnkle].x, r: lf.p[LM.rAnkle].x, hipX: c.hip.x };
+      }
+
+      const saAvg = (armAvg - g.armZero) / (th.arm - g.armZero);
+      const saMin = (armMin - g.armZero) / (th.armMin - g.armZero);
+      const sa = Math.min(saAvg, saMin);
+      const sl = (leg - g.legZero) / (th.leg - g.legZero);
+      const wristsHigh = P[LM.lWrist].y <= P[LM.lShoulder].y + 0.08 * (base.torso || 0.25)
+        && P[LM.rWrist].y <= P[LM.rShoulder].y + 0.08 * (base.torso || 0.25);
+
+      let fault = null;
+      if (!rest && Math.abs(armL - armR) > 52 && Math.max(armL, armR) > 90 && sl >= 0.5) {
+        fault = '雙手要一齊舉高，唔好只舉一邊';
+      }
+      if (!rest && base.jackRest && base.leg && armAvg >= 85 && sl >= 0.85) {
+        const refL = base.jackRest.l, refR = base.jackRest.r;
+        const signL = refL >= base.jackRest.hipX ? 1 : -1;
+        const signR = -signL;
+        const outL = ((lf.p[LM.lAnkle].x - refL) * signL) / base.leg;
+        const outR = ((lf.p[LM.rAnkle].x - refR) * signR) / base.leg;
+        if (Math.max(outL, outR) >= g.minAnkleOut && Math.min(outL, outR) < g.minAnkleOut * 0.25) {
+          fault = '雙腳要一齊向兩邊打開，唔好單邊踏步';
+        }
+      }
+
+      let p = Math.max(0, Math.min(sa, sl));
+      if (p >= 1 && !wristsHigh) p = 0.92;
+      let tip = null;
+      if (sa >= 1 && sl < 0.6) tip = '雙腳要一齊打開';
+      else if (sl >= 1 && sa < 0.6) tip = '雙手要一齊舉高過頭';
+      const sizeMsg = standingSize(f);
+      return {
+        ok: true, valid: true,
+        ch: [{ p, rest }],
+        ready: stand && !sizeMsg,
+        hint: sizeMsg || (stand ? null : '請企直，雙手垂低、雙腳合埋'),
+        fault, tip,
+        effort: Math.max(0, Math.max(sa, sl)),
+        dbg: { 左臂角: armL, 右臂角: armR, 兩腿角: leg },
+      };
+    },
+  },
+
+  knees: {
+    id: 'knees', name: '站立提腿', en: 'High Knees', category: 'cardio',
+    kind: 'reps', strategy: 'independent', unit: '下', channels: 2,
+    view: '正面企立',
+    readyText: '企直，雙腳貼地、全身入鏡',
+    setup: '面向鏡頭企直，由頭到腳都要入鏡。',
+    rule: '單腳提起膝頭到接近髖部高度，上身保持企直，落返地先計一下。',
+    shallow: '膝頭提高少少，上身保持企直',
+    guideSteps: ['雙腳貼地企直面向鏡頭', '單腳提起膝頭到接近髖高，另一隻腳踩穩', '放低隻腳落地，輪流交替提腿'],
+    measure(f, base, level, lf = f) {
+      const th = T.knees[level], g = T.knees;
+      const miss = standingFraming(f, { both: true });
+      if (miss) return no(miss);
+      const c = centers(f), P = f.p;
+      const ext = [P[LM.lKnee].y - P[LM.lHip].y, P[LM.rKnee].y - P[LM.rHip].y];
+      const kL2 = sideKnee2(f, SIDES.l), kR2 = sideKnee2(f, SIDES.r);
+      const kL = effectiveSideKnee(f, c, SIDES.l, 0), kR = effectiveSideKnee(f, c, SIDES.r, 0);
+      const k2 = (kL2 + kR2) / 2;
+      const ln = leanAngle(c);
+      const maxExt = Math.max(ext[0], ext[1], 0.02);
+      const legEst = Math.max(base.leg ?? 0, Math.abs(c.ankle.y - c.hip.y), 0.15);
+      const levelFeet = Math.abs(P[LM.lAnkle].y - P[LM.rAnkle].y) / legEst < 0.08 && Math.abs(ext[0] - ext[1]) / maxExt < 0.25;
+      const straight = k2 >= 163 && upright(c, 22) && levelFeet;
+      if (straight) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+
+      const lifts = [0, 1].map((i) => {
+        const ref = Math.max(base.thigh?.[i] ?? 0, 0.6 * maxExt, 0.02);
+        return 1 - ext[i] / ref;
+      });
+      const airs = [0, 1].map((i) => estimateFootAir(lf, base, i));
+      const bothUp = airs[0] >= th.air && airs[1] >= th.air;
+
+      let fault = null;
+      if (bothUp) fault = '唔好雙腳一齊跳，要單腳輪流提腿';
+      else if (ln > th.leanMax) fault = '上身保持企直，唔好彎腰迎膝';
+
+      const ch = [0, 1].map((i) => {
+        const kneeAng = i === 0 ? kL : kR;
+        const oppAir = airs[1 - i];
+        const liftScore = Math.max(0, lifts[i]) / th.lift;
+        const airScore = base.feet?.[i] ? Math.max(0, airs[i]) / th.air : (airs[i] >= th.air ? 1 : Math.max(0, airs[i]) / th.air);
+        let p = Math.min(liftScore, airScore);
+        if (f.w && kneeAng > g.maxKneeFlex && p >= 0.85) p = 0.80;
+        if (oppAir > g.maxSupportAir && p >= 0.85) p = 0.75;
+        if (bothUp) p = 0;
+        const rest = lifts[i] <= g.restLift && airs[i] <= g.restAir;
+        return { p, rest };
+      });
+      const sizeMsg = standingSize(f);
+      return {
+        ok: true, valid: true,
+        ch,
+        ready: straight && !sizeMsg,
+        hint: sizeMsg || (straight ? null : '請企直'),
+        fault,
+        cancelRep: bothUp ? fault : null,
+        dbg: { '左膝%': lifts[0] * 100, '右膝%': lifts[1] * 100, '左離地%': airs[0] * 100, '右離地%': airs[1] * 100, 前傾: ln },
+      };
+    },
+  },
+
+  cross_crunch: {
+    id: 'cross_crunch', name: '企立交錯碰膝', en: 'Standing Cross Crunch', category: 'coord',
+    kind: 'reps', strategy: 'alternating', unit: '下', channels: 2,
+    view: '正面企立',
+    readyText: '企直，雙手輕放頭側',
+    setup: '面向鏡頭企直，雙手輕放耳邊或頭側，全身入鏡。',
+    rule: '提起膝頭，用對邊手踭轉身靠近膝頭，再企直放低腳、左右交替。',
+    shallow: '提起膝頭，用對邊手踭靠近',
+    guideSteps: ['雙手輕放頭側、企直準備', '右膝抬高，同時左踭轉身靠近右膝', '企直放低腳後換另一邊'],
+    measure(f, base, level, lf = f) {
+      const th = T.cross_crunch[level], g = T.cross_crunch;
+      const miss = standingFraming(f, { both: true, elbows: true });
+      if (miss) return no(miss);
+      const c = centers(f), P = f.p;
+      const { t2, t3 } = getTorsoRef(f, base, c);
+      const k2 = kneeAngle2(f);
+      const elbowsApart = Math.abs(P[LM.lElbow].x - P[LM.rElbow].x) >= 0.55 * t2;
+      const elbowsUp = P[LM.lElbow].y < c.hip.y && P[LM.rElbow].y < c.hip.y;
+      const straight = k2 >= 162 && upright(c, 22) && elbowsApart && elbowsUp;
+      if (straight) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+
+      const ext = [P[LM.lKnee].y - P[LM.lHip].y, P[LM.rKnee].y - P[LM.rHip].y];
+      const lifts = [0, 1].map((i) => {
+        const ref = Math.max(base.thigh?.[i] ?? 0, 0.6 * Math.max(...ext), 0.02);
+        return 1 - ext[i] / ref;
+      });
+      const airs = [0, 1].map((i) => estimateFootAir(lf, base, i));
+      const midX = (c.sh.x + c.hip.x) / 2;
+      let fault = null;
+
+      // ch[0]: left knee + right elbow; ch[1]: right knee + left elbow
+      const ch = [0, 1].map((i) => {
+        const kSide = SIDE_LIST[i];
+        const oppSide = SIDE_LIST[1 - i];
+        const eOpp = P[oppSide.elbow];
+        const eSame = P[kSide.elbow];
+        const kneePt = P[kSide.knee];
+
+        const d2 = dist(eOpp, kneePt) / t2;
+        const dSame2 = dist(eSame, kneePt) / t2;
+        const d3 = f.w && t3 ? dist3(f.w[oppSide.elbow], f.w[kSide.knee]) / t3 : null;
+
+        const ownSign = Math.sign((base.elbowX?.[1 - i] ?? P[oppSide.shoulder].x) - midX) || (i === 0 ? -1 : 1);
+        const oppElbowRefX = base.elbowX?.[1 - i] ?? P[oppSide.shoulder].x;
+        const towardMidShift = ((oppElbowRefX - eOpp.x) * ownSign) / t2;
+        const distFromMidSigned = ((eOpp.x - midX) * ownSign) / t2;
+        const elbowCrossed = towardMidShift >= g.elbowShiftMin && distFromMidSigned <= g.midlineBand;
+
+        const sLift = Math.max(0, lifts[i]) / th.lift;
+        const sD2 = clamp((1.15 - d2) / (1.15 - th.dist2), 0, 1.3);
+        const sD3 = d3 == null ? sD2 : clamp((1.35 - d3) / (1.35 - th.dist3), 0, 1.3);
+        const footOk = airs[i] >= g.minAir && airs[1 - i] <= g.maxSupportAir;
+
+        let p = Math.min(sLift, sD2, sD3);
+        if (!elbowCrossed && p >= 0.75) p = 0.72;
+        if (!footOk && p >= 0.75) p = 0.70;
+
+        if (lifts[i] >= th.lift * 0.8 && dSame2 < d2 * 0.85 && dSame2 <= th.dist2 * 1.1) {
+          fault = '要用對邊手踭靠近膝頭，唔好同邊相碰';
+        } else if (lifts[i] >= th.lift && !elbowCrossed && d2 > th.dist2 * 1.2) {
+          fault = '唔好只抬膝，對邊手踭要轉身靠近';
+        }
+
+        const elbowBack = distFromMidSigned >= g.midlineBand * 1.2;
+        const rest = lifts[i] <= g.restLift && airs[i] <= g.maxSupportAir && elbowBack;
+        return { p, rest };
+      });
+
+      const sizeMsg = standingSize(f);
+      return {
+        ok: true, valid: true,
+        ch,
+        ready: straight && !sizeMsg,
+        hint: sizeMsg || (straight ? null : '請企直，雙手輕放頭側'),
+        fault,
+        dbg: { '左膝%': lifts[0] * 100, '右膝%': lifts[1] * 100 },
+      };
+    },
+  },
+
+  squat_hold: {
+    id: 'squat_hold', name: '紮馬撐住', en: 'Squat Hold', category: 'lower',
+    kind: 'hold', strategy: 'hold', unit: '秒', channels: 0,
+    view: '正面或微斜企立',
+    readyText: '先企直校準，準備好先蹲低紮馬',
+    setup: '喺空地面向鏡頭企直校準，開始後蹲低紮馬並保持唔郁。',
+    rule: '雙腳貼地，膝頭屈到合格深度並保持高度先計時；企起、踮腳或移腳會停錶。',
+    shallow: '蹲低少少，雙腳貼地',
+    guideSteps: ['雙腳約膊闊貼地企直校準', '倒數後蹲低到大腿接近水平', '保持高度唔郁撐住計秒'],
+    measure(f, base, level, lf = f) {
+      const th = T.squat_hold[level], g = T.squat_hold;
+      const miss = standingFraming(f, { both: true });
+      if (miss) return no(miss);
+      const c = centers(f);
+      const k2 = kneeAngle2(f);
+      const straight = k2 >= 162 && upright(c, 22);
+      if (straight && !base.frozen) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+
+      const kL = effectiveSideKnee(f, c, SIDES.l, g.knee3Offset);
+      const kR = effectiveSideKnee(f, c, SIDES.r, g.knee3Offset);
+      const drop = base.leg ? (c.hip.y - base.hipY) / base.leg : 0;
+      const ln = leanAngle(c);
+      const dL = footDrift(lf, base, 0), dR = footDrift(lf, base, 1);
+      const footMovedY = Math.max(dL.dy, dR.dy) > g.maxFootY;
+      let footMovedX = false;
+      if (base.holdFeetX && base.leg) {
+        const dxL = Math.abs(lf.p[LM.lAnkle].x - base.holdFeetX[0]) / base.leg;
+        const dxR = Math.abs(lf.p[LM.rAnkle].x - base.holdFeetX[1]) / base.leg;
+        footMovedX = Math.max(dxL, dxR) > g.maxFootX;
+      }
+
+      let hint = null;
+      if (footMovedY) hint = '雙腳保持貼地，唔好踮腳或抬腳';
+      else if (footMovedX) hint = '雙腳踩穩原位，唔好跨步移動';
+      else if (ln > th.leanMax) hint = '上身挺直少少，唔好過度彎腰';
+      else if (drop < th.hipDrop || kL > th.kneeMax || kR > th.kneeMax) hint = '蹲低少少，保持呢個高度';
+      else if (kL < th.kneeMin || kR < th.kneeMin) hint = '蹲得太低喇，輕微升返少少撐住';
+      else if (Math.abs(kL - kR) > g.maxKneeDiff) hint = '兩邊腳平均受力';
+
+      const holding = !hint && base.leg != null;
+      if (holding && base.frozen && !base.holdFeetX) {
+        base.holdFeetX = [lf.p[LM.lAnkle].x, lf.p[LM.rAnkle].x];
+      }
+      const sizeMsg = standingSize(f);
+      return {
+        ok: true, valid: true,
+        ch: [],
+        holding,
+        knownBad: !holding,
+        ready: straight && !sizeMsg && base.leg != null,
+        hint: base.frozen ? (hint || '保持呢個高度，撐住') : (sizeMsg || (straight ? null : '請企直校準')),
+        tip: base.frozen ? hint : null,
+        dbg: { 左膝: kL, 右膝: kR, '髖降%': drop * 100, 前傾: ln, '腳移Y%': Math.max(dL.dy, dR.dy) * 100 },
+      };
+    },
+  },
+
+  single_leg_balance: {
+    id: 'single_leg_balance', name: '金雞獨立', en: 'Single-Leg Balance', category: 'coord',
+    kind: 'hold', strategy: 'hold', unit: '秒', channels: 0,
+    view: '正面企立',
+    readyText: '先雙腳平排企直校準',
+    setup: '面向鏡頭雙腳自然平排企直校準，開始後抬起一隻腳保持平衡。',
+    rule: '抬起一隻腳離地並與支撐腳分開，支撐腳踩穩伸直、上身企直先計時。',
+    shallow: '抬起一隻腳少少，另一隻腳踩穩',
+    guideSteps: ['雙腳自然平排企直校準', '開始後抬起一隻腳明顯離地', '兩腳分開、望前面保持平衡撐住'],
+    measure(f, base, level, lf = f) {
+      const th = T.single_leg_balance[level], g = T.single_leg_balance;
+      const miss = standingFraming(f, { both: true });
+      if (miss) return no(miss);
+      const c = centers(f);
+      const kL = sideKnee2(f, SIDES.l), kR = sideKnee2(f, SIDES.r);
+      const straight = kL >= 162 && kR >= 162 && upright(c, 20);
+      if (straight && !base.frozen) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+
+      const airL = estimateFootAir(lf, base, 0);
+      const airR = estimateFootAir(lf, base, 1);
+      const lUp = airL >= th.air;
+      const rUp = airR >= th.air;
+      const ln = leanAngle(c);
+      const leg = base.leg || 0.4;
+
+      let hint = null;
+      if (!lUp && !rUp) {
+        hint = '抬起一隻腳少少，另一隻腳踩穩';
+      } else if (lUp && rUp) {
+        hint = '保持一隻腳踩穩地面，唔好雙腳離地';
+      } else {
+        const swingIdx = lUp ? 0 : 1;
+        const supIdx = 1 - swingIdx;
+        if (base.balanceSupport != null && base.balanceSupport !== supIdx) {
+          hint = '唔好換腳，單腳撐住';
+        } else {
+          const supSide = SIDE_LIST[supIdx];
+          const swingSide = SIDE_LIST[swingIdx];
+          const supDrift = footDrift(lf, base, supIdx);
+          const supAnchorX = base.balanceSupportX ?? lf.p[supSide.ankle].x;
+          const supDx = Math.abs(lf.p[supSide.ankle].x - supAnchorX) / leg;
+          const supKnee = supIdx === 0 ? kL : kR;
+          const supFootPt = footTarget(f, supSide);
+          const swingFootPt = footTarget(f, swingSide);
+          const hipShift = Math.abs(c.hip.x - supFootPt.x) / leg;
+          const sep = distToSegment(swingFootPt, f.p[supSide.knee], f.p[supSide.ankle]) / leg;
+
+          if (supDrift.ok && (supDx > g.maxSupportX || supDrift.dy > g.maxSupportY)) {
+            hint = '支撐腳踩穩原位，唔好跳步';
+          } else if (supKnee < th.supportKnee) {
+            hint = '支撐腳保持伸直';
+          } else if (ln > th.leanMax) {
+            hint = '上身保持企直，望前面平衡';
+          } else if (hipShift > g.maxHipShift) {
+            hint = '重心放穩喺支撐腳上';
+          } else if (sep < g.minSep) {
+            hint = '兩隻腳分開，唔好靠喺小腿借力';
+          } else if (base.frozen && base.balanceSupport == null) {
+            base.balanceSupport = supIdx;
+            base.balanceSupportX = lf.p[supSide.ankle].x;
+          }
+        }
+      }
+
+      const holding = !hint && base.leg != null;
+      const sizeMsg = standingSize(f);
+      return {
+        ok: true, valid: true,
+        ch: [],
+        holding,
+        knownBad: !holding,
+        ready: straight && !sizeMsg && base.leg != null,
+        hint: base.frozen ? (hint || '兩隻腳分開，望前面保持平衡') : (sizeMsg || (straight ? null : '請雙腳平排企直校準')),
+        tip: base.frozen ? hint : null,
+        dbg: { '左離地%': airL * 100, '右離地%': airR * 100, 前傾: ln, 支撐側: base.balanceSupport ?? -1 },
+      };
+    },
+  },
+
+  windmill: {
+    id: 'windmill', name: '企立風車觸腳', en: 'Standing Windmill', category: 'coord',
+    kind: 'reps', strategy: 'alternating', unit: '下', channels: 2,
+    view: '正面企立，雙腳闊站',
+    readyText: '雙腳張開闊過膊頭，雙手打開企直',
+    setup: '面向鏡頭，雙腳張開約 1.3–1.7 倍膊闊、雙臂打開企直。',
+    rule: '伸手向對邊腳觸碰，雙膝保持伸直，再完全企直打開雙手、左右交替。',
+    shallow: '伸手向對邊腳，再完全企直',
+    guideSteps: ['雙腳闊過膊頭、雙手向兩側打開', '彎腰轉體，右手伸向左手對邊腳尖', '企直返開手姿勢，換左手碰右腳'],
+    measure(f, base, level, lf = f) {
+      const th = T.windmill[level], g = T.windmill;
+      const miss = standingFraming(f, { both: true, arms: true });
+      if (miss) return no(miss);
+      const c = centers(f), P = f.p;
+      const { t2, t3 } = getTorsoRef(f, base, c);
+      const kL = sideKnee2(f, SIDES.l), kR = sideKnee2(f, SIDES.r);
+      const minKnee = Math.min(kL, kR);
+      const ln = leanAngle(c);
+      const shW = Math.abs(P[LM.lShoulder].x - P[LM.rShoulder].x) || 0.14;
+      const stanceW = Math.abs(P[LM.lAnkle].x - P[LM.rAnkle].x);
+      const wideStance = stanceW >= shW * 1.15;
+      const wristsAboveHip = P[LM.lWrist].y <= c.hip.y + 0.08 * t2 && P[LM.rWrist].y <= c.hip.y + 0.08 * t2;
+      const midX = c.hip.x;
+      const lSign = Math.sign(P[LM.lShoulder].x - P[LM.rShoulder].x) || 1;
+      const wristsOwnSide = (P[LM.lWrist].x - midX) * lSign > 0 && (P[LM.rWrist].x - midX) * (-lSign) > 0;
+      const straight = ln <= g.restLean && minKnee >= g.restKnee && wideStance && wristsAboveHip && wristsOwnSide;
+      if (straight) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+
+      const feetOk = estimateFootAir(lf, base, 0) <= g.maxFootAir && estimateFootAir(lf, base, 1) <= g.maxFootAir;
+      let fault = null;
+      if (!straight && minKnee < th.minKnee && ln >= th.lean * 0.7) {
+        fault = '雙腳保持伸直，唔好用深蹲代替轉體';
+      }
+
+      // ch[0]: left wrist to right foot; ch[1]: right wrist to left foot
+      const ch = [0, 1].map((i) => {
+        const armSide = SIDE_LIST[i];
+        const oppSide = SIDE_LIST[1 - i];
+        const wrist = P[armSide.wrist];
+        const oppFoot = footTarget(f, oppSide);
+        const sameFoot = footTarget(f, armSide);
+
+        const d2 = dist(wrist, oppFoot) / t2;
+        const dSame2 = dist(wrist, sameFoot) / t2;
+        const w3 = f.w?.[armSide.wrist], oppF3 = footTarget3(f, oppSide);
+        const d3 = w3 && oppF3 && t3 ? dist3(w3, oppF3) / t3 : null;
+
+        const oppSign = Math.sign(oppFoot.x - midX) || (i === 0 ? -lSign : lSign);
+        const crossed = (wrist.x - midX) * oppSign > 0;
+        const belowKnee = wrist.y >= P[oppSide.knee].y - 0.05 * (base.leg || 0.35);
+
+        const sLean = ln / th.lean;
+        const sD2 = clamp((1.5 - d2) / (1.5 - th.dist2), 0, 1.3);
+        const sD3 = d3 == null ? sD2 : clamp((1.7 - d3) / (1.7 - th.dist3), 0, 1.3);
+        let p = Math.min(sLean, sD2, sD3);
+        if ((!crossed || !belowKnee || !feetOk || minKnee < th.minKnee) && p >= 0.78) p = 0.75;
+
+        if (ln >= th.lean * 0.85 && dSame2 < d2 * 0.8 && dSame2 <= th.dist2 * 1.15) {
+          fault = '要用對邊手碰對邊腳，唔好同邊碰腳';
+        }
+
+        const rest = ln <= g.restLean && minKnee >= g.restKnee && wristsAboveHip && wristsOwnSide;
+        return { p, rest };
+      });
+
+      const sizeMsg = standingSize(f);
+      return {
+        ok: true, valid: true,
+        ch,
+        ready: straight && !sizeMsg,
+        hint: sizeMsg || (!wideStance ? '雙腳再張開少少（闊過膊頭）' : (straight ? null : '企直打開雙手')),
+        fault,
+        dbg: { 前傾: ln, 最低膝角: minKnee, 站距比: stanceW / shW },
+      };
+    },
+  },
+
+  side_lunge: {
+    id: 'side_lunge', name: '側弓步', en: 'Side Lunge', category: 'lower',
+    kind: 'reps', strategy: 'alternating', unit: '下', channels: 2,
+    view: '正面企立，雙腳闊站',
+    readyText: '雙腳闊站（約 1.5–2 倍膊闊），企直置中',
+    setup: '面向鏡頭雙腳張開闊站企直，雙腳踩穩原位唔好移動。',
+    rule: '髖部橫移向屈膝嗰邊並蹲低，另一隻腳保持伸直，返到中間換邊。',
+    shallow: '髖移向屈膝嗰邊，另一邊腳伸直',
+    guideSteps: ['雙腳張開闊站、重心置中企直', '向左側移髖屈左膝，右腳保持伸直', '推返上嚟返到中間，換另一邊'],
+    measure(f, base, level, lf = f) {
+      const th = T.side_lunge[level], g = T.side_lunge;
+      const miss = standingFraming(f, { both: true });
+      if (miss) return no(miss);
+      const c = centers(f), P = f.p;
+      const kL = effectiveSideKnee(f, c, SIDES.l, g.knee3Offset);
+      const kR = effectiveSideKnee(f, c, SIDES.r, g.knee3Offset);
+      const kL2 = sideKnee2(f, SIDES.l), kR2 = sideKnee2(f, SIDES.r);
+      const shW = Math.abs(P[LM.lShoulder].x - P[LM.rShoulder].x) || 0.14;
+      const stanceW = Math.abs(P[LM.lAnkle].x - P[LM.rAnkle].x);
+      const wideStance = stanceW >= shW * 1.25;
+      const straight = kL2 >= 158 && kR2 >= 158 && upright(c, 22) && wideStance;
+      if (straight) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+
+      const refStance = Math.max(base.stanceW || stanceW, 0.12);
+      const refHipX = base.hipX ?? ((P[LM.lAnkle].x + P[LM.rAnkle].x) / 2);
+      const drop = base.leg ? (c.hip.y - base.hipY) / base.leg : 0;
+      const dL = footDrift(lf, base, 0), dR = footDrift(lf, base, 1);
+      const feetSlid = (dL.ok && dL.dx > g.maxFootSlide) || (dR.ok && dR.dx > g.maxFootSlide);
+      const feetLifted = estimateFootAir(lf, base, 0) > g.maxFootAir || estimateFootAir(lf, base, 1) > g.maxFootAir;
+
+      let fault = null;
+      if (feetSlid || feetLifted) fault = '雙腳踩穩原位，唔好滑腳或移腳';
+      else if (kL < th.activeKnee + 10 && kR < th.activeKnee + 10) fault = '另一隻腳要保持伸直，唔好雙膝一齊屈';
+
+      const ch = [0, 1].map((i) => {
+        const actSide = SIDE_LIST[i];
+        const actFootX = base.feetX?.[i] ?? P[actSide.ankle].x;
+        const dir = Math.sign(actFootX - refHipX) || (i === 0 ? 1 : -1);
+        const shift = ((c.hip.x - refHipX) * dir) / refStance;
+        const actK = i === 0 ? kL : kR;
+        const oppK = i === 0 ? kR2 : kL2;
+
+        const sShift = Math.max(0, shift) / th.shift;
+        const sKnee = Math.max(0, 165 - actK) / (165 - th.activeKnee);
+        const sDrop = Math.max(0, drop) / th.hipDrop;
+        let p = Math.min(sShift, sKnee, sDrop);
+        if ((oppK < th.straightKnee || feetSlid || feetLifted) && p >= 0.78) p = 0.74;
+
+        const rest = Math.abs((c.hip.x - refHipX) / refStance) <= g.restShift
+          && kL2 >= g.restKnee && kR2 >= g.restKnee && drop <= g.restDrop;
+        return { p, rest };
+      });
+
+      const sizeMsg = standingSize(f);
+      return {
+        ok: true, valid: true,
+        ch,
+        ready: straight && !sizeMsg,
+        hint: sizeMsg || (!wideStance ? '雙腳再張開闊站（約 1.5 倍膊闊）' : (straight ? null : '企直返到中間')),
+        fault,
+        cancelRep: feetSlid ? fault : null,
+        dbg: { 左膝: kL, 右膝: kR, '髖降%': drop * 100, 橫移: (c.hip.x - refHipX) / refStance },
+      };
+    },
+  },
+
+  cross_punch: {
+    id: 'cross_punch', name: '對角出拳', en: 'Cross Punch', category: 'coord',
+    kind: 'reps', strategy: 'alternating', unit: '下', channels: 2,
+    view: '正面企立，雙手放胸前護手',
+    readyText: '企直，雙手微屈放胸前護手',
+    setup: '面向鏡頭企直，雙拳放喺胸前護手位，留足夠出拳空間。',
+    rule: '向對邊斜上方伸直手臂出拳，另一隻手保持護手，收返胸前後換邊。',
+    shallow: '向對邊斜上方伸直手臂',
+    guideSteps: ['企直，雙拳放喺胸前護手位', '一手向對側斜上方伸直出拳，另一手守胸前', '收返拳頭到胸前，換另一隻手'],
+    measure(f, base, level) {
+      const th = T.cross_punch[level], g = T.cross_punch;
+      const miss = standingFraming(f, { both: true, arms: true, elbows: true });
+      if (miss) return no(miss);
+      const c = centers(f), P = f.p;
+      const { t2 } = getTorsoRef(f, base, c);
+      const eL = elbowAngle(f, SIDES.l), eR = elbowAngle(f, SIDES.r);
+      const ln = leanAngle(c);
+      const midX = (c.sh.x + c.hip.x) / 2;
+      const shSignL = Math.sign(P[LM.lShoulder].x - P[LM.rShoulder].x) || 1;
+
+      const guardL = eL <= g.restElbow && (P[LM.lWrist].x - midX) * shSignL >= -0.05 * t2;
+      const guardR = eR <= g.restElbow && (P[LM.rWrist].x - midX) * (-shSignL) >= -0.05 * t2;
+      const bothGuard = guardL && guardR && upright(c, g.leanMax) && kneeAngle2(f) >= 158;
+      if (bothGuard) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+
+      const bothExtended = eL >= th.elbow * 0.92 && eR >= th.elbow * 0.92;
+      let fault = null;
+      if (bothExtended) fault = '唔好雙手一齊揮，另一隻手要放胸前護手';
+      else if (ln > g.leanMax) fault = '上身保持企直';
+
+      const ch = [0, 1].map((i) => {
+        const s = SIDE_LIST[i];
+        const opp = SIDE_LIST[1 - i];
+        const eAng = i === 0 ? eL : eR;
+        const oppAng = i === 0 ? eR : eL;
+        const wrist = P[s.wrist];
+        const towardOpp = Math.sign(P[opp.shoulder].x - P[s.shoulder].x) || (i === 0 ? -shSignL : shSignL);
+
+        const cross = ((wrist.x - midX) * towardOpp) / t2;
+        const guard = base.guardWrist?.[i] ?? { x: P[s.shoulder].x, y: (P[s.shoulder].y + c.hip.y) / 2 };
+        const u = (wrist.x - guard.x) * towardOpp;
+        const v = guard.y - wrist.y;
+        const travel = Math.hypot(u, v) / t2;
+        const alpha = u > 1e-4 ? (Math.atan2(v, u) * 180) / Math.PI : -90;
+        const angOk = u > 0 && alpha >= th.angMin && alpha <= th.angMax;
+        const guardOk = oppAng <= g.guardElbowMax;
+
+        const sElbow = clamp((eAng - 105) / (th.elbow - 105), 0, 1.3);
+        const sCross = clamp((cross + 0.08) / (th.cross + 0.08), 0, 1.3);
+        const sTravel = travel / g.minTravel;
+        let p = Math.min(sElbow, sCross, sTravel);
+        if ((!angOk || !guardOk || bothExtended) && p >= 0.78) p = 0.74;
+
+        if (eAng >= th.elbow && travel >= g.minTravel * 0.92 && cross < th.cross * 0.35) {
+          fault = '要向對邊斜上方出拳，唔好向前直打';
+        }
+
+        const rest = (i === 0 ? guardL : guardR) && cross <= 0.04;
+        return { p, rest };
+      });
+
+      const sizeMsg = standingSize(f);
+      return {
+        ok: true, valid: true,
+        ch,
+        ready: bothGuard && !sizeMsg,
+        hint: sizeMsg || (bothGuard ? null : '請企直，雙拳放胸前護手'),
+        fault,
+        cancelRep: bothExtended ? fault : null,
+        dbg: { 左手踭: eL, 右手踭: eR, 前傾: ln },
+      };
+    },
+  },
+
+  squat_jump: {
+    id: 'squat_jump', name: '深蹲跳', en: 'Squat Jump', category: 'cardio',
+    kind: 'reps', strategy: 'compound_jump', unit: '下', channels: 1,
+    view: '正面或微斜企立，預留起跳空間',
+    readyText: '企直，頭頂留足起跳空間',
+    setup: '固定鏡頭正面或微斜企直，頭頂預留足夠空間，起跳唔好出鏡。',
+    rule: '先蹲低，再雙腳一齊向上跳離地面，落地企穩先計一下。',
+    shallow: '先蹲低，再雙腳一齊跳起',
+    guideSteps: ['企直準備，頭頂留足空間', '屈膝蹲低蓄力，雙腳貼地', '雙腳一齊跳離地面，落地企穩計一下'],
+    measure(f, base, level, lf = f) {
+      const th = T.squat_jump[level], g = T.squat_jump;
+      const miss = standingFraming(f, { both: true });
+      if (miss) return no(miss);
+      const c = centers(f);
+      const k2 = kneeAngle2(f), k3 = kneeAngle3(f);
+      const airL = estimateFootAir(lf, base, 0);
+      const airR = estimateFootAir(lf, base, 1);
+      const grounded = base.leg ? (airL <= 0.035 && airR <= 0.035) : true;
+      const straight = k2 >= g.restKnee && upright(c, 22) && grounded;
+      if (straight && !base.frozen) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+
+      const drop = base.leg ? (c.hip.y - base.hipY) / base.leg : 0;
+      const hipRise = base.leg ? (base.hipY - lf.p[LM.lHip].y * 0.5 - lf.p[LM.rHip].y * 0.5) / base.leg : 0;
+      const front = frontFactor(f, c);
+      const sSide = Math.max(0, 170 - k2) / (170 - th.knee);
+      const sFront = k3 == null ? sSide : Math.max(0, 165 - k3) / (165 - (th.knee + g.knee3Offset));
+      const sKnee = front * sFront + (1 - front) * sSide;
+      const sDrop = Math.max(0, drop) / th.hipDrop;
+      const squatP = Math.min(sDrop, sKnee / g.kneeLeniency);
+
+      const ln = leanAngle(c);
+      const outTop = lf.p[LM.nose].y < 0.01;
+      const lAir = airL >= th.air;
+      const rAir = airR >= th.air;
+      const bothAir = lAir && rAir && hipRise >= th.hipRise && !outTop;
+      const singleFootAir = (lAir !== rAir) && Math.abs(airL - airR) >= th.air * 0.6;
+      const hipMovingUp = base.prevHipY != null ? (base.prevHipY - c.hip.y) > 0.002 : false;
+      base.prevHipY = c.hip.y;
+
+      const settled = grounded && k2 >= g.restKnee && Math.abs(drop) <= g.restDrop && upright(c, 25);
+      const bottom = squatP >= 1 && grounded && ln <= g.leanMax;
+      const takeoff = k2 >= g.takeoffKnee && (hipMovingUp || hipRise > 0 || (airL > 0.015 && airR > 0.015));
+
+      const sizeMsg = standingSize(f);
+      return {
+        ok: true, valid: true,
+        ch: [{ p: Math.max(squatP, bothAir ? 1.15 : 0), rest: settled }],
+        ready: straight && !sizeMsg && !outTop && f.p[LM.nose].y > 0.12,
+        hint: outTop ? '跳出咗畫面頂，請行後少少' : (sizeMsg || (f.p[LM.nose].y <= 0.12 ? '頭頂空間唔夠起跳，請行後少少' : (straight ? null : '請企直'))),
+        fault: ln > g.leanMax ? '唔好彎腰，要屈膝蹲低再跳' : null,
+        phaseSignals: {
+          squatP, drop, hipRise, k2, airL, airR, grounded, settled, bottom, takeoff, bothAir, singleFootAir, outTop,
+        },
+        dbg: { '蹲幅%': squatP * 100, '左離地%': airL * 100, '右離地%': airR * 100, '髖升%': hipRise * 100, 膝角: k2 },
+      };
+    },
+  },
+};
+
+export const EXERCISE_ORDER = [
+  'squat', 'jack', 'knees',
+  'cross_crunch', 'squat_hold', 'single_leg_balance',
+  'windmill', 'side_lunge', 'cross_punch', 'squat_jump',
+];
+
+export function measureRaw(ex, lm, world, aspect, base = createBaseline(), level = 'standard') {
+  const f = makeFrame(lm, world, aspect);
+  return EXERCISES[ex].measure(f, base, level, f);
+}
+
+export { clamp };

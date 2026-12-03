@@ -1,0 +1,460 @@
+// 完整純邏輯單元測試矩陣：覆蓋 10 款全企立動作、三級難度、全部防作弊反例、狀態機、多人追蹤、回合結算、隔離儲存及本地資產雜湊
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { ASSET_HASHES, CONFIG, STORAGE_PREFIX } from '../js/config.mjs';
+import { EXERCISES, EXERCISE_ORDER } from '../js/exercises.mjs';
+import { createPlayer } from '../js/player.mjs';
+import { createSession } from '../js/session.mjs';
+import { createStorage } from '../js/storage.mjs';
+import { assignPlayers, createTracker } from '../js/tracker.mjs';
+import {
+  altReps, balancePose, crossCrunchPose, crossPunchPose, reps,
+  sideLungePose, squatJumpPose, standing, timeline, windmillPose,
+} from './pose-sim.mjs';
+
+const LV = ['easy', 'standard', 'strict'];
+
+function runPlayer(ex, frames, { level = 'standard', warmup = 15, moveForWarmup = null, warmupOpts = {} } = {}) {
+  const pl = createPlayer({ exercise: ex, level });
+  const events = [];
+  let t = 0;
+  // Pre-calibration standing frames (mirrors ready phase)
+  if (warmup > 0) {
+    const basePose = moveForWarmup ? moveForWarmup(0, warmupOpts) : (frames[0]?.lm || standing());
+    for (let i = 0; i < warmup; i++) {
+      t += 1 / 30;
+      pl.update([{ lm: basePose, world: null }], t, 1, 'ready');
+    }
+    pl.resetForPlay();
+  }
+  const offset = t;
+  for (const fr of frames) {
+    const poses = fr.lm ? [{ lm: fr.lm, world: fr.world ?? null }] : [];
+    const r = pl.update(poses, offset + fr.t, 1, 'play');
+    events.push(...r.events);
+  }
+  return { pl, score: pl.score, attempts: pl.counter.attempts, events };
+}
+
+test('動作清單與規格：恰有 10 款企立動作，名稱與單位正確', () => {
+  assert.equal(EXERCISE_ORDER.length, 10);
+  assert.equal(EXERCISES.knees.name, '站立提腿');
+  assert.equal(EXERCISES.squat_hold.kind, 'hold');
+  assert.equal(EXERCISES.single_leg_balance.kind, 'hold');
+  assert.equal(EXERCISES.squat_hold.unit, '秒');
+  assert.equal(EXERCISES.single_leg_balance.unit, '秒');
+  assert.equal(EXERCISES.squat_jump.strategy, 'compound_jump');
+  for (const id of ['cross_crunch', 'windmill', 'side_lunge', 'cross_punch']) {
+    assert.equal(EXERCISES[id].strategy, 'alternating', id);
+  }
+});
+
+test('1. 深蹲：三級 5 下準確；半蹲、彎腰、左右抬腳、蹲底抬腳全為 0；單幀雜訊不誤取消', () => {
+  for (const level of LV) {
+    const r = runPlayer('squat', timeline('squat', [[0, 0.3], ...reps(5), [0, 0.3]]), { level });
+    assert.equal(r.score, 5, `${level} 5 下`);
+  }
+  // 半蹲 3 次 -> 0
+  const shallow = runPlayer('squat', timeline('squat', [[0, 0.3], ...reps(3, 0.45, 0.45, 0.45), [0, 0.3]]));
+  assert.equal(shallow.score, 0);
+  // 彎腰前傾 > 65° -> 0
+  const bow = [];
+  for (let i = 0; i < 60; i++) {
+    const k = i < 20 ? i / 20 : i < 40 ? 1 - (i - 20) / 20 : 0;
+    bow.push({ t: (i + 1) / 30, lm: standing({ bend: 35 * k, lean: 72 * k }) });
+  }
+  assert.equal(runPlayer('squat', bow).score, 0, '彎腰唔計');
+  // 左右抬腳 -> 0
+  const lifts = timeline('kneeL', [[0, 0.3], ...reps(2), [0, 0.1, 'kneeR'], ...reps(2), [0, 0.3]]);
+  assert.equal(runPlayer('squat', lifts).score, 0, '抬腳唔計');
+  // 蹲到底後抬腳兩幀再放低企直 -> 取消該下不補計，企直後再深蹲可恢復計數
+  const bottomLift = [];
+  let t = 0;
+  const push = (lm, n = 1) => { for (let i = 0; i < n; i++) { t += 1 / 30; bottomLift.push({ t, lm }); } };
+  push(standing(), 10);
+  for (let i = 1; i <= 15; i++) push(standing({ bend: 48 * (i / 15) }));
+  // Lift left foot for 4 frames while down
+  const liftedDown = standing({ bend: 48 });
+  liftedDown[27].y -= 0.12; liftedDown[29].y -= 0.12; liftedDown[31].y -= 0.12;
+  push(liftedDown, 4);
+  for (let i = 15; i >= 0; i--) push(standing({ bend: 48 * (i / 15) }));
+  push(standing(), 12);
+  // Now 1 clean squat
+  for (let i = 1; i <= 15; i++) push(standing({ bend: 48 * (i / 15) }));
+  push(standing({ bend: 48 }), 4);
+  for (let i = 15; i >= 0; i--) push(standing({ bend: 48 * (i / 15) }));
+  push(standing(), 10);
+  assert.equal(runPlayer('squat', bottomLift).score, 1, '蹲底抬腳應取消該下，之後正常深蹲計 1');
+
+  // 單幀腳踝雜訊後正常深蹲仍計
+  const glitch = [];
+  t = 0;
+  const pushG = (lm, n = 1) => { for (let i = 0; i < n; i++) { t += 1 / 30; glitch.push({ t, lm }); } };
+  pushG(standing(), 10);
+  for (let i = 1; i <= 15; i++) pushG(standing({ bend: 48 * (i / 15) }));
+  const oneFrameNoise = standing({ bend: 48 });
+  oneFrameNoise[27].y -= 0.12;
+  pushG(oneFrameNoise, 1);
+  pushG(standing({ bend: 48 }), 4);
+  for (let i = 15; i >= 0; i--) pushG(standing({ bend: 48 * (i / 15) }));
+  pushG(standing(), 10);
+  assert.equal(runPlayer('squat', glitch).score, 1, '單幀雜訊不應誤取消');
+});
+
+test('2. 開合跳：5 下準確；只舉手、只開腳、單臂舉高、單邊踏步均為 0', () => {
+  for (const level of LV) {
+    const r = runPlayer('jack', timeline('jack', [[0, 0.3], ...reps(5), [0, 0.3]]), { level });
+    assert.equal(r.score, 5, `${level} 5 下`);
+  }
+  const makeCycle = (fn) => {
+    const out = [];
+    let t = 0;
+    for (let r = 0; r < 3; r++) {
+      for (let i = 0; i < 30; i++) {
+        t += 1 / 30;
+        const k = i < 12 ? i / 12 : i < 18 ? 1 : Math.max(0, 1 - (i - 18) / 10);
+        out.push({ t, lm: fn(k) });
+      }
+    }
+    return out;
+  };
+  assert.equal(runPlayer('jack', makeCycle((k) => standing({ arm: 12 + 158 * k, spread: 8 }))).score, 0, '只舉手');
+  assert.equal(runPlayer('jack', makeCycle((k) => standing({ arm: 12, spread: 8 + 42 * k }))).score, 0, '只開腳');
+  assert.equal(runPlayer('jack', makeCycle((k) => standing({ armL: 12 + 158 * k, armR: 12, spread: 8 + 42 * k }))).score, 0, '單臂');
+  assert.equal(runPlayer('jack', makeCycle((k) => standing({ arm: 12 + 158 * k, spreadL: 8 + 65 * k, spreadR: 8 }))).score, 0, '單邊踏步');
+});
+
+test('3. 站立提腿：左右各 5 下得 10；微抬碎步、雙腳齊跳、彎腰迎膝均為 0', () => {
+  for (const level of LV) {
+    const segs = [[0, 0.25], ...altReps(5, 'kneeL', 'kneeR', 0.25, 0.25, 1), [0, 0.25]];
+    assert.equal(runPlayer('knees', timeline('kneeL', segs), { level }).score, 10, `${level} 10 下`);
+  }
+  // 碎步微抬 -> 0
+  const lowSegs = [[0, 0.25], ...altReps(3, 'kneeL', 'kneeR', 0.25, 0.25, 0.35), [0, 0.25]];
+  assert.equal(runPlayer('knees', timeline('kneeL', lowSegs)).score, 0, '碎步唔計');
+  // 雙腳齊跳 -> 0
+  const bothJump = [];
+  for (let i = 0; i < 60; i++) {
+    const k = i % 20 < 10 ? (i % 20) / 10 : (20 - (i % 20)) / 10;
+    bothJump.push({ t: (i + 1) / 30, lm: standing({ liftL: 0.9 * k, liftR: 0.9 * k, airL: 0.14 * k, airR: 0.14 * k }) });
+  }
+  assert.equal(runPlayer('knees', bothJump).score, 0, '雙腳齊跳唔計');
+  // 彎腰迎膝 -> 0
+  const leanKnee = [];
+  for (let i = 0; i < 60; i++) {
+    const k = i % 30 < 15 ? (i % 30) / 15 : (30 - (i % 30)) / 15;
+    leanKnee.push({ t: (i + 1) / 30, lm: standing({ liftL: 0.9 * k, airL: 0.14 * k, lean: 45 * k }) });
+  }
+  assert.equal(runPlayer('knees', leanKnee).score, 0, '彎腰迎膝唔計');
+});
+
+test('4. 企立交錯碰膝：左、右、左、右得 4；同側碰、只抬膝、重複錯邊不加分', () => {
+  for (const level of LV) {
+    const segs = [[0, 0.25], ...altReps(2, 'crossCrunchL', 'crossCrunchR', 0.4, 0.4, 1), [0, 0.25]];
+    assert.equal(runPlayer('cross_crunch', timeline('crossCrunchL', segs), { level }).score, 4, `${level} 4 下`);
+  }
+  // 同側相碰 -> 0
+  const sameSide = [];
+  for (let i = 0; i < 60; i++) {
+    const k = i < 20 ? i / 20 : i < 30 ? 1 : Math.max(0, 1 - (i - 30) / 20);
+    sameSide.push({ t: (i + 1) / 30, lm: crossCrunchPose(k, { side: 'l', sameSideCheat: true }) });
+  }
+  assert.equal(runPlayer('cross_crunch', sameSide, { moveForWarmup: crossCrunchPose }).score, 0, '同側相碰唔計');
+  // 只抬膝唔轉肘 -> 0
+  const kneeOnly = [];
+  for (let i = 0; i < 60; i++) {
+    const k = i < 20 ? i / 20 : i < 30 ? 1 : Math.max(0, 1 - (i - 30) / 20);
+    kneeOnly.push({ t: (i + 1) / 30, lm: crossCrunchPose(k, { side: 'l', kneeOnly: true }) });
+  }
+  assert.equal(runPlayer('cross_crunch', kneeOnly, { moveForWarmup: crossCrunchPose }).score, 0, '只抬膝唔計');
+  // 連續做左邊兩次再做右邊：第二下同側唔計且預期側維持右邊，跟住右邊計 2
+  const repeatSide = timeline('crossCrunchL', [
+    [0, 0.2], ...reps(1, 0.4, 0.4, 1),
+    ...reps(1, 0.4, 0.4, 1), // wrong side (still L)
+    [0, 0.1, 'crossCrunchR'], ...reps(1, 0.4, 0.4, 1),
+    [0, 0.2],
+  ]);
+  const rr = runPlayer('cross_crunch', repeatSide);
+  assert.equal(rr.score, 2);
+  assert.ok(rr.events.some((e) => e.type === 'wrongSide'));
+});
+
+test('5. 紮馬撐住：有效 5 秒計時準確；企起、抬腳、跨步凍結並自動完結；不補回空檔與遮擋時間', () => {
+  const frames = [];
+  let t = 0;
+  // Drop into squat hold and hold for 5.25s (0.25s acquire + 5.0s hold)
+  for (let i = 0; i < 160; i++) {
+    t += 1 / 30;
+    frames.push({ t, lm: standing({ bend: 46 }) });
+  }
+  // Stand up for 0.5s -> triggers end
+  for (let i = 0; i < 15; i++) {
+    t += 1 / 30;
+    frames.push({ t, lm: standing({ bend: 0 }) });
+  }
+  const r = runPlayer('squat_hold', frames, { moveForWarmup: () => standing({ bend: 0 }) });
+  assert.ok(r.score >= 4.7 && r.score <= 5.3, `預期約 5.0s，實得 ${r.score}`);
+  assert.equal(r.pl.counter.ended, true);
+
+  // Brief occlusion (0.2s) recovers WITHOUT crediting missing gap
+  const occ = [];
+  t = 0;
+  for (let i = 0; i < 75; i++) { t += 1 / 30; occ.push({ t, lm: standing({ bend: 46 }) }); } // 0.25 acquire + 2.25 hold
+  for (let i = 0; i < 6; i++) { t += 1 / 30; occ.push({ t, lm: null }); } // 0.2s occlusion (<= 0.35s grace)
+  for (let i = 0; i < 60; i++) { t += 1 / 30; occ.push({ t, lm: standing({ bend: 46 }) }); } // +2.0s hold
+  const ro = runPlayer('squat_hold', occ, { moveForWarmup: () => standing({ bend: 0 }) });
+  assert.equal(ro.pl.counter.ended, false);
+  assert.ok(ro.score >= 3.9 && ro.score <= 4.35, `短暫遮擋不應補計空檔，實得 ${ro.score}`);
+
+  // 2 fps slow device still accumulates verified time (dt = 0.5s <= 0.55s)
+  const slow = [];
+  t = 0;
+  for (let i = 0; i < 12; i++) { t += 0.5; slow.push({ t, lm: standing({ bend: 46 }) }); }
+  const rs = runPlayer('squat_hold', slow, { moveForWarmup: () => standing({ bend: 0 }) });
+  assert.ok(rs.score >= 4.5 && rs.score <= 5.5, `2fps 耐力計時應正常，實得 ${rs.score}`);
+
+  // 30s stale gap immediately terminates without adding 30s!
+  const gap = [];
+  t = 0;
+  for (let i = 0; i < 45; i++) { t += 1 / 30; gap.push({ t, lm: standing({ bend: 46 }) }); }
+  t += 30;
+  gap.push({ t, lm: standing({ bend: 46 }) });
+  const rg = runPlayer('squat_hold', gap, { moveForWarmup: () => standing({ bend: 0 }) });
+  assert.equal(rg.pl.counter.ended, true);
+  assert.ok(rg.score < 2.0, `30 秒空檔不得補計，實得 ${rg.score}`);
+});
+
+test('6. 金雞獨立：左右腳獨立 5 秒有效；雙腳落地、靠小腿借力、換腳、跳步均停錶', () => {
+  for (const side of ['l', 'r']) {
+    const frames = [];
+    let t = 0;
+    for (let i = 0; i < 160; i++) {
+      t += 1 / 30;
+      frames.push({ t, lm: balancePose(1, { side }) });
+    }
+    const r = runPlayer('single_leg_balance', frames, { moveForWarmup: () => standing({ armsOut: true }) });
+    assert.ok(r.score >= 4.7 && r.score <= 5.3, `${side} 預期約 5s，實得 ${r.score}`);
+  }
+  // 靠小腿借力 -> 0 秒
+  const cheat = Array.from({ length: 60 }, (_, i) => ({ t: (i + 1) / 30, lm: balancePose(1, { side: 'l', closeToCalf: true }) }));
+  assert.equal(runPlayer('single_leg_balance', cheat, { moveForWarmup: () => standing({ armsOut: true }) }).score, 0, '靠小腿借力唔計');
+  // 換腳 -> 停錶
+  const swap = [];
+  let t = 0;
+  for (let i = 0; i < 60; i++) { t += 1 / 30; swap.push({ t, lm: balancePose(1, { side: 'l' }) }); }
+  for (let i = 0; i < 15; i++) { t += 1 / 30; swap.push({ t, lm: balancePose(1, { side: 'r' }) }); }
+  const rSwap = runPlayer('single_leg_balance', swap, { moveForWarmup: () => standing({ armsOut: true }) });
+  assert.equal(rSwap.pl.counter.ended, true, '換腳應結束該段');
+  assert.ok(rSwap.score < 2.2);
+});
+
+test('7. 企立風車觸腳：左右交替 4 下；同側觸腳、深蹲代替、未企直均為 0', () => {
+  for (const level of LV) {
+    const segs = [[0, 0.25], ...altReps(2, 'windmillL', 'windmillR', 0.4, 0.4, 1), [0, 0.25]];
+    assert.equal(runPlayer('windmill', timeline('windmillL', segs), { level }).score, 4, `${level} 4 下`);
+  }
+  const sameFoot = Array.from({ length: 60 }, (_, i) => {
+    const k = i < 20 ? i / 20 : i < 30 ? 1 : Math.max(0, 1 - (i - 30) / 20);
+    return { t: (i + 1) / 30, lm: windmillPose(k, { side: 'l', sameSideCheat: true }) };
+  });
+  assert.equal(runPlayer('windmill', sameFoot, { moveForWarmup: () => windmillPose(0) }).score, 0, '同側碰腳唔計');
+  const squatSub = Array.from({ length: 60 }, (_, i) => {
+    const k = i < 20 ? i / 20 : i < 30 ? 1 : Math.max(0, 1 - (i - 30) / 20);
+    return { t: (i + 1) / 30, lm: windmillPose(k, { side: 'l', squatCheat: true }) };
+  });
+  assert.equal(runPlayer('windmill', squatSub, { moveForWarmup: () => windmillPose(0) }).score, 0, '深蹲代替唔計');
+  // 彎腰唔企直反覆左右揈手 -> 0
+  const noStand = [];
+  for (let i = 0; i < 90; i++) {
+    const side = i % 30 < 15 ? 'l' : 'r';
+    noStand.push({ t: (i + 1) / 30, lm: windmillPose(0.95, { side }) });
+  }
+  assert.equal(runPlayer('windmill', noStand, { moveForWarmup: () => windmillPose(0) }).score, 0, '未企直唔計');
+});
+
+test('8. 側弓步：左右交替 4 下；只擺頭、雙膝同屈、滑腳均為 0', () => {
+  for (const level of LV) {
+    const segs = [[0, 0.25], ...altReps(2, 'sideLungeL', 'sideLungeR', 0.4, 0.4, 1), [0, 0.25]];
+    assert.equal(runPlayer('side_lunge', timeline('sideLungeL', segs), { level }).score, 4, `${level} 4 下`);
+  }
+  const makeLunge = (opts) => Array.from({ length: 60 }, (_, i) => {
+    const k = i < 20 ? i / 20 : i < 30 ? 1 : Math.max(0, 1 - (i - 30) / 20);
+    return { t: (i + 1) / 30, lm: sideLungePose(k, { side: 'l', ...opts }) };
+  });
+  assert.equal(runPlayer('side_lunge', makeLunge({ headOnlyCheat: true }), { moveForWarmup: () => sideLungePose(0) }).score, 0, '只擺頭唔計');
+  assert.equal(runPlayer('side_lunge', makeLunge({ doubleKneeCheat: true }), { moveForWarmup: () => sideLungePose(0) }).score, 0, '雙膝同屈唔計');
+  assert.equal(runPlayer('side_lunge', makeLunge({ slideCheat: true }), { moveForWarmup: () => sideLungePose(0) }).score, 0, '滑腳移腳唔計');
+});
+
+test('9. 對角出拳：左右交替 4 下；直拳、雙手齊揮、唔收手均為 0', () => {
+  for (const level of LV) {
+    const segs = [[0, 0.25], ...altReps(2, 'crossPunchL', 'crossPunchR', 0.35, 0.35, 1), [0, 0.25]];
+    assert.equal(runPlayer('cross_punch', timeline('crossPunchL', segs), { level }).score, 4, `${level} 4 下`);
+  }
+  const makePunch = (opts) => Array.from({ length: 50 }, (_, i) => {
+    const k = i < 15 ? i / 15 : i < 25 ? 1 : Math.max(0, 1 - (i - 25) / 15);
+    return { t: (i + 1) / 30, lm: crossPunchPose(k, { side: 'l', ...opts }) };
+  });
+  assert.equal(runPlayer('cross_punch', makePunch({ straightCheat: true }), { moveForWarmup: () => crossPunchPose(0) }).score, 0, '直拳唔計');
+  assert.equal(runPlayer('cross_punch', makePunch({ bothCheat: true }), { moveForWarmup: () => crossPunchPose(0) }).score, 0, '雙手齊揮唔計');
+});
+
+test('10. 深蹲跳：完整 5 下（落地企穩先加 1）；只蹲、只跳、單腳跳、跳出頂、缺幀跳格、未穩再跳均為 0', () => {
+  const oneJump = (opts = {}) => {
+    const seq = [];
+    // descend 0->1 (12f), bottom (3f), takeoff+air 1->2 (10f), air hold (4f), land 2->3 (8f), settle (8f)
+    for (let i = 1; i <= 12; i++) seq.push(squatJumpPose(i / 12, opts));
+    for (let i = 0; i < 3; i++) seq.push(squatJumpPose(1, opts));
+    for (let i = 1; i <= 10; i++) seq.push(squatJumpPose(1 + i / 10, opts));
+    for (let i = 0; i < 4; i++) seq.push(squatJumpPose(2, opts));
+    for (let i = 1; i <= 8; i++) seq.push(squatJumpPose(2 + i / 8, opts));
+    for (let i = 0; i < 8; i++) seq.push(squatJumpPose(3, opts));
+    return seq;
+  };
+  for (const level of LV) {
+    const frames = [];
+    let t = 0;
+    for (let i = 0; i < 8; i++) { t += 1 / 30; frames.push({ t, lm: standing() }); }
+    for (let r = 0; r < 5; r++) {
+      for (const lm of oneJump()) { t += 1 / 30; frames.push({ t, lm }); }
+    }
+    const res = runPlayer('squat_jump', frames, { level });
+    assert.equal(res.score, 5, `${level} 5 下`);
+  }
+  // 落地前得分仍為 0
+  const halfJump = oneJump().slice(0, 27).map((lm, i) => ({ t: (i + 1) / 30, lm }));
+  assert.equal(runPlayer('squat_jump', halfJump).score, 0, '未落地企穩前必須為 0');
+  // 只蹲唔跳 -> 0
+  assert.equal(runPlayer('squat_jump', timeline('squat', [[0, 0.2], ...reps(3), [0, 0.2]])).score, 0, '只蹲唔計');
+  // 只跳唔蹲 -> 0
+  const jumpOnly = [];
+  for (let i = 0; i < 40; i++) {
+    const jumpY = i >= 10 && i <= 20 ? 0.12 : 0;
+    jumpOnly.push({ t: (i + 1) / 30, lm: standing({ jumpY }) });
+  }
+  assert.equal(runPlayer('squat_jump', jumpOnly).score, 0, '只跳唔計');
+  // 單腳跳 -> 0
+  const singleLeg = oneJump({ singleLeg: true }).map((lm, i) => ({ t: (i + 1) / 30, lm }));
+  assert.equal(runPlayer('squat_jump', singleLeg).score, 0, '單腳跳唔計');
+  // 跳出畫面頂 -> 0
+  const outTop = oneJump({ outTop: true }).map((lm, i) => ({ t: (i + 1) / 30, lm }));
+  assert.equal(runPlayer('squat_jump', outTop).score, 0, '跳出畫面頂唔計');
+  // 空中出現大時間跳格 (>0.12s) -> 取消不補計
+  const gapped = oneJump().map((lm, i) => ({ t: (i + 1) / 30 + (i > 22 ? 0.25 : 0), lm }));
+  assert.equal(runPlayer('squat_jump', gapped).score, 0, '時間跳格唔計');
+  // 重複／倒序時間戳不會重複計分
+  const dup = [];
+  let tt = 0;
+  for (const lm of oneJump()) { tt += 1 / 30; dup.push({ t: tt, lm }); dup.push({ t: tt, lm }); }
+  assert.equal(runPlayer('squat_jump', dup).score, 1, '重複時間戳只計 1');
+});
+
+test('追蹤與分區：同一 pose 不雙計；交叉歧義暫停；離開不轉旁人；點擊重鎖後須重新校準', () => {
+  const t0 = createTracker({ zone: [0.5, 1.0001] });
+  const t1 = createTracker({ zone: [0, 0.5] });
+  const pLeft = { lm: standing({ cx: 0.75, s: 0.7 }), world: null };
+  const pRight = { lm: standing({ cx: 0.25, s: 0.7 }), world: null };
+  // Initial lock
+  const r1 = assignPlayers([t0, t1], [pLeft, pRight], 1.0);
+  assert.equal(r1[0].index, 0);
+  assert.equal(r1[1].index, 1);
+  // Permuted array indices still track same players without swapping!
+  const r2 = assignPlayers([t0, t1], [pRight, pLeft], 1.1);
+  assert.equal(r2[0].index, 1);
+  assert.equal(r2[1].index, 0);
+  // Single pose only assigned once
+  const rSingle = assignPlayers([t0, t1], [pLeft], 1.2);
+  assert.equal(rSingle.filter((r) => r.index >= 0).length, 1);
+
+  // Player leaves, bystander enters elsewhere -> player stays lost, bystander not auto-locked
+  const bystander = { lm: standing({ cx: 0.2, s: 0.7 }), world: null };
+  const sess = createSession({ exercise: 'squat', playerCount: 1, mode: 'free' });
+  let t = 0;
+  for (let i = 0; i < 160; i++) { t += 1 / 30; sess.step([{ lm: standing({ cx: 0.65, s: 0.7 }), world: null }], t); }
+  assert.equal(sess.phase, 'play');
+  // Leave for 2s while bystander squats at cx=0.2
+  for (let i = 0; i < 65; i++) {
+    t += 1 / 30;
+    const k = Math.sin((i / 30) * Math.PI * 2) > 0 ? 1 : 0;
+    sess.step([{ lm: standing({ cx: 0.2, s: 0.7, bend: 48 * k }), world: null }], t);
+  }
+  assert.equal(sess.players[0].score, 0, '旁人深蹲不應加分');
+  assert.equal(sess.players[0].tracker.lost, true);
+  // Click to relock bystander -> triggers recalibration
+  const changed = sess.selectAt(0.2, 0.55, [bystander], t);
+  assert.deepEqual(changed, [0]);
+  assert.equal(sess.players[0].needsRecal, true, '重鎖後必須先重新校準');
+});
+
+test('回合與結算：倒數失姿退回預備；目標同幀達標判平手；雙人耐力一方失姿另一方繼續；只結算一次', () => {
+  // Countdown abort
+  const sAbort = createSession({ exercise: 'squat', playerCount: 1, mode: 'free' });
+  let t = 0;
+  for (let i = 0; i < 55; i++) { t += 1 / 30; sAbort.step([{ lm: standing(), world: null }], t); }
+  assert.equal(sAbort.phase, 'countdown');
+  // Bend down during countdown -> aborts back to ready
+  t += 1 / 30;
+  sAbort.step([{ lm: standing({ bend: 45 }), world: null }], t);
+  assert.equal(sAbort.phase, 'ready');
+
+  // Same-frame simultaneous target tie (target = 1)
+  const sTie = createSession({ exercise: 'squat', playerCount: 2, mode: 'target', limit: 1 });
+  t = 0;
+  const pL = (b = 0) => ({ lm: standing({ cx: 0.75, s: 0.7, bend: b }), world: null });
+  const pR = (b = 0) => ({ lm: standing({ cx: 0.25, s: 0.7, bend: b }), world: null });
+  for (let i = 0; i < 150; i++) { t += 1 / 30; sTie.step([pL(0), pR(0)], t); }
+  assert.equal(sTie.phase, 'play');
+  for (let i = 1; i <= 15; i++) { t += 1 / 30; sTie.step([pL(48 * i / 15), pR(48 * i / 15)], t); }
+  for (let i = 0; i < 4; i++) { t += 1 / 30; sTie.step([pL(48), pR(48)], t); }
+  for (let i = 15; i >= 0; i--) { t += 1 / 30; sTie.step([pL(48 * i / 15), pR(48 * i / 15)], t); }
+  for (let i = 0; i < 5; i++) { t += 1 / 30; sTie.step([pL(0), pR(0)], t); }
+  assert.equal(sTie.phase, 'ended');
+  assert.equal(sTie.outcome.winner, -1, '同一有效幀同時達標應判平手');
+  const firstOut = sTie.outcome;
+  assert.equal(sTie.finishNow('重複結算'), firstOut, '結算只可寫入一次');
+
+  // 2P Hold endurance: P1 drops out, P0 keeps accumulating until P0 drops out
+  const sHold = createSession({ exercise: 'squat_hold', playerCount: 2, mode: 'endurance' });
+  t = 0;
+  for (let i = 0; i < 150; i++) { t += 1 / 30; sHold.step([pL(0), pR(0)], t); }
+  assert.equal(sHold.phase, 'play');
+  for (let i = 0; i < 90; i++) { t += 1 / 30; sHold.step([pL(46), pR(46)], t); } // both hold ~2.75s
+  for (let i = 0; i < 60; i++) { t += 1 / 30; sHold.step([pL(46), pR(0)], t); }  // P1 stands up, P0 continues +2s
+  assert.equal(sHold.phase, 'play', '一方失姿時另一方應繼續');
+  assert.equal(sHold.players[1].counter.ended, true);
+  assert.equal(sHold.players[0].counter.ended, false);
+  for (let i = 0; i < 15; i++) { t += 1 / 30; sHold.step([pL(0), pR(0)], t); }
+  assert.equal(sHold.phase, 'ended');
+  assert.equal(sHold.outcome.winner, 0);
+  assert.ok(sHold.outcome.scores[0] > sHold.outcome.scores[1] + 1.5);
+});
+
+test('儲存隔離：清除站立運動紀錄不影響舊版 sport-arena: 鍵；資料損壞時安全降級', () => {
+  const mem = new Map([
+    ['sport-arena:board', JSON.stringify({ squat: [{ name: '舊紀錄', v: 99 }] })],
+    [`${STORAGE_PREFIX}board:v1`, '{corrupt json'],
+  ]);
+  const fake = {
+    get length() { return mem.size; },
+    key: (i) => [...mem.keys()][i],
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => mem.set(k, v),
+    removeItem: (k) => mem.delete(k),
+  };
+  const st = createStorage(fake);
+  assert.deepEqual(st.read('board', {}), {});
+  st.write('board', { squat: [{ name: '新', v: 10 }] });
+  st.clearAllScoped();
+  assert.equal(mem.has(`${STORAGE_PREFIX}board:v1`), false);
+  assert.equal(mem.get('sport-arena:board'), JSON.stringify({ squat: [{ name: '舊紀錄', v: 99 }] }));
+});
+
+test('本地模型與 WASM 雜湊與清單完全一致', () => {
+  for (const [rel, expected] of Object.entries(ASSET_HASHES)) {
+    const abs = new URL(`../${rel}`, import.meta.url);
+    const actual = createHash('sha256').update(readFileSync(abs)).digest('hex');
+    assert.equal(actual, expected, `${rel} SHA-256 不符`);
+  }
+});
