@@ -43,27 +43,27 @@ const solo = (seq) => seq.map(([a, , d]) => [a, null, d]);
 const SCENARIOS = {
   squat: {
     setup: { players: 1, ex: 'squat', repMode: 'free' },
-    seq: solo([['sq_stand', 0, LEAD], ...cyc(5, 'sq_bottom', 'sq_stand', 1.3), ['sq_quarter', 0, 1.3], ['sq_stand', 0, 2], ...cyc(2, 'knee_high', 'sq_stand', 1.3), ['sq_stand', 0, 35]]),
+    seq: solo([['sq_stand', 0, LEAD], ...cyc(5, 'sq_bottom', 'sq_stand', 1.3), ['sq_quarter', 0, 1.3], ['sq_stand', 0, 2], ...cyc(2, 'knee_high', 'sq_stand', 1.3), ['sq_stand', 0, 70]]),
     wait: 16, settle: 10, check: (s) => s[0] === 5,
   },
   squat2p: {
     setup: { players: 2, ex: 'squat', repMode: 'free' },
-    seq: [['sq_stand', 'sq_stand', LEAD], ...cyc(3, 'sq_bottom', 'sq_stand', 1.3, 'sq_bottom', 'sq_stand'), ...cyc(2, 'sq_stand', 'sq_stand', 1.3, 'sq_bottom', 'sq_stand'), ['sq_quarter', 'sq_quarter', 1.3], ['sq_stand', 'sq_stand', 35]],
+    seq: [['sq_stand', 'sq_stand', LEAD], ...cyc(3, 'sq_bottom', 'sq_stand', 1.3, 'sq_bottom', 'sq_stand'), ...cyc(2, 'sq_stand', 'sq_stand', 1.3, 'sq_bottom', 'sq_stand'), ['sq_quarter', 'sq_quarter', 1.3], ['sq_stand', 'sq_stand', 70]],
     wait: 16, settle: 3, check: (s) => s[0] === 5 && s[1] === 3,
   },
   knees: {
     setup: { players: 1, ex: 'knees', repMode: 'free' },
-    seq: solo([['sq_stand', 0, LEAD], ['knee_low', 0, 1.5], ...cyc(4, 'knee_high', 'knee_low', 1.2), ['knee_low', 0, 35]]),
+    seq: solo([['sq_stand', 0, LEAD], ['knee_low', 0, 1.5], ...cyc(4, 'knee_high', 'knee_low', 1.2), ['knee_low', 0, 70]]),
     wait: 15, settle: 3, check: (s) => s[0] === 4,
   },
   squat_hold: {
     setup: { players: 1, ex: 'squat_hold', holdMode: 'endurance' },
-    seq: solo([['sq_stand', 0, 12], ['sq_bottom', 0, 7.5], ['sq_stand', 0, 25]]),
+    seq: solo([['sq_stand', 0, 13], ['sq_bottom', 0, 7.5], ['sq_stand', 0, 60]]),
     hold: true,
   },
   single_leg_balance: {
     setup: { players: 1, ex: 'single_leg_balance', holdMode: 'endurance' },
-    seq: solo([['sq_stand', 0, 12], ['knee_high', 0, 7.5], ['sq_stand', 0, 25]]),
+    seq: solo([['sq_stand', 0, 13], ['knee_high', 0, 7.5], ['sq_stand', 0, 60]]),
     hold: true,
   },
 };
