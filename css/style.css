@@ -57,7 +57,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, label:has(> inp
 .btn.danger { background: rgba(248, 113, 113, 0.14); border-color: rgba(248, 113, 113, 0.45); color: #fecaca; }
 .btn.danger:hover { background: rgba(248, 113, 113, 0.24); }
 .btn.big { min-height: 52px; font-size: 18px; padding: 12px 26px; width: 100%; }
-.btn.mini { min-height: 36px; min-width: 36px; padding: 6px 11px; font-size: 13px; border-radius: 9px; }
+.btn.mini { min-height: 44px; min-width: 44px; padding: 8px 13px; font-size: 13px; border-radius: 10px; }
 .btn small { font-weight: 600; opacity: 0.72; font-size: 12px; }
 
 /* ---------- Home ---------- */
@@ -154,16 +154,16 @@ button:focus-visible, input:focus-visible, select:focus-visible, label:has(> inp
 .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; }
 .seg label { position: relative; cursor: pointer; display: block; }
 .seg input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-.seg span {
+.seg > label > span {
   display: flex; align-items: center; justify-content: center; gap: 6px;
   min-height: 44px; padding: 8px 10px; border-radius: 11px;
   border: 1px solid var(--line); background: var(--card-2);
   font-weight: 700; font-size: 14px; text-align: center;
   transition: background-color 0.15s, border-color 0.15s, color 0.15s;
 }
-.seg span svg { width: 17px; height: 17px; }
-.seg input:checked + span { background: #1e2d45; border-color: var(--accent); color: var(--accent); }
-.seg.small span { min-height: 44px; font-size: 14px; }
+.seg > label > span svg { width: 17px; height: 17px; }
+.seg > label > input:checked + span { background: #1e2d45; border-color: var(--accent); color: var(--accent); }
+.seg.small > label > span { min-height: 44px; font-size: 14px; }
 
 .names { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
 .name { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 700; }

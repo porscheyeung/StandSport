@@ -10,5 +10,5 @@ export default {
     viewport: { width: 1440, height: 900 },
     launchOptions: { args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--autoplay-policy=no-user-gesture-required'] },
   },
-  webServer: { command: 'python3 -m http.server 4192 --bind 127.0.0.1', url: 'http://127.0.0.1:4192', reuseExistingServer: true },
+  webServer: { command: 'node tools/serve.mjs 4192', url: 'http://127.0.0.1:4192', reuseExistingServer: true },
 };

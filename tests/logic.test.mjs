@@ -122,8 +122,12 @@ test('2. 開合跳：5 下準確；只舉手、只開腳、單臂舉高、單邊
   };
   assert.equal(runPlayer('jack', makeCycle((k) => standing({ arm: 12 + 158 * k, spread: 8 }))).score, 0, '只舉手');
   assert.equal(runPlayer('jack', makeCycle((k) => standing({ arm: 12, spread: 8 + 42 * k }))).score, 0, '只開腳');
-  assert.equal(runPlayer('jack', makeCycle((k) => standing({ armL: 12 + 158 * k, armR: 12, spread: 8 + 42 * k }))).score, 0, '單臂');
-  assert.equal(runPlayer('jack', makeCycle((k) => standing({ arm: 12 + 158 * k, spreadL: 8 + 65 * k, spreadR: 8 }))).score, 0, '單邊踏步');
+  assert.equal(runPlayer('jack', makeCycle((k) => standing({ armL: 12 + 158 * k, armR: 12, spread: 8 + 42 * k, jumpY: 0.06 * Math.sin(k * Math.PI) }))).score, 0, '單臂');
+  assert.equal(runPlayer('jack', makeCycle((k) => standing({ arm: 12 + 158 * k, spreadL: 8 + 65 * k, spreadR: 8, jumpY: 0.06 * Math.sin(k * Math.PI) }))).score, 0, '單邊踏步');
+  // 雙腳全程貼地橫滑（jumpY = 0）→ 三級全部為 0
+  for (const level of LV) {
+    assert.equal(runPlayer('jack', makeCycle((k) => standing({ arm: 12 + 158 * k, spread: 8 + 42 * k, jumpY: 0 })), { level }).score, 0, `${level} 雙腳貼地滑開唔計`);
+  }
 });
 
 test('3. 站立提腿：左右各 5 下得 10；微抬碎步、雙腳齊跳、彎腰迎膝均為 0', () => {
@@ -344,6 +348,18 @@ test('10. 深蹲跳：完整 5 下（落地企穩先加 1）；只蹲、只跳�
   // 空中出現大時間跳格 (>0.12s) -> 取消不補計
   const gapped = oneJump().map((lm, i) => ({ t: (i + 1) / 30 + (i > 22 ? 0.25 : 0), lm }));
   assert.equal(runPlayer('squat_jump', gapped).score, 0, '時間跳格唔計');
+  // 空中持續 0.20s 無有效姿勢（每 40ms 送一個空姿勢）→ 必須取消不計分
+  const missingAir = [];
+  let tm = 0;
+  const baseSeq = oneJump();
+  for (let i = 0; i < baseSeq.length; i++) {
+    tm += 1 / 30;
+    missingAir.push({ t: tm, lm: baseSeq[i] });
+    if (i === 27) {
+      for (let g = 0; g < 5; g++) { tm += 0.04; missingAir.push({ t: tm, lm: null }); }
+    }
+  }
+  assert.equal(runPlayer('squat_jump', missingAir).score, 0, '空中 0.20s 無姿勢空檔必須取消');
   // 重複／倒序時間戳不會重複計分
   const dup = [];
   let tt = 0;
@@ -374,13 +390,18 @@ test('追蹤與分區：同一 pose 不雙計；交叉歧義暫停；離開不�
   let t = 0;
   for (let i = 0; i < 160; i++) { t += 1 / 30; sess.step([{ lm: standing({ cx: 0.65, s: 0.7 }), world: null }], t); }
   assert.equal(sess.phase, 'play');
-  // Leave for 2s while bystander squats at cx=0.2
+  // Player leaves for 2s -> same-sized bystander stands at the EXACT same position and squats -> still lost & 0 score!
   for (let i = 0; i < 65; i++) {
     t += 1 / 30;
-    const k = Math.sin((i / 30) * Math.PI * 2) > 0 ? 1 : 0;
-    sess.step([{ lm: standing({ cx: 0.2, s: 0.7, bend: 48 * k }), world: null }], t);
+    sess.step([], t);
   }
-  assert.equal(sess.players[0].score, 0, '旁人深蹲不應加分');
+  assert.equal(sess.players[0].tracker.lost, true);
+  for (let i = 0; i < 45; i++) {
+    t += 1 / 30;
+    const k = i < 15 ? i / 15 : i < 25 ? 1 : Math.max(0, 1 - (i - 25) / 15);
+    sess.step([{ lm: standing({ cx: 0.65, s: 0.7, bend: 48 * k }), world: null }], t);
+  }
+  assert.equal(sess.players[0].score, 0, '失蹤後原位替換玩家未經點擊重鎖不應得分');
   assert.equal(sess.players[0].tracker.lost, true);
   // Click to relock bystander -> triggers recalibration
   const changed = sess.selectAt(0.2, 0.55, [bystander], t);
@@ -429,6 +450,16 @@ test('回合與結算：倒數失姿退回預備；目標同幀達標判平手�
   assert.equal(sHold.phase, 'ended');
   assert.equal(sHold.outcome.winner, 0);
   assert.ok(sHold.outcome.scores[0] > sHold.outcome.scores[1] + 1.5);
+
+  // Hold no-start timeout: solo standing still > 10s must settle cleanly as ended ('逾時未開始')
+  const sTimeout = createSession({ exercise: 'squat_hold', playerCount: 1, mode: 'endurance' });
+  t = 0;
+  for (let i = 0; i < 150; i++) { t += 1 / 30; sTimeout.step([{ lm: standing(), world: null }], t); }
+  assert.equal(sTimeout.phase, 'play');
+  for (let i = 0; i < 330; i++) { t += 1 / 30; sTimeout.step([{ lm: standing(), world: null }], t); }
+  assert.equal(sTimeout.phase, 'ended', '耐力模式逾時未開始必須自動結算');
+  assert.equal(sTimeout.outcome.scores[0], 0);
+  assert.equal(sTimeout.outcome.endReasons[0], '逾時未開始');
 });
 
 test('儲存隔離：清除站立運動紀錄不影響舊版 sport-arena: 鍵；資料損壞時安全降級', () => {

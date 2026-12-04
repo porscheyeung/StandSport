@@ -69,7 +69,7 @@ const SCENARIOS = {
 };
 
 const port = 4193;
-const server = urlArg ? null : spawn('python3', ['-m', 'http.server', String(port), '--bind', '127.0.0.1'], { stdio: 'ignore' });
+const server = urlArg ? null : spawn('node', ['tools/serve.mjs', String(port)], { stdio: 'ignore' });
 const base = urlArg || `http://127.0.0.1:${port}/`;
 await new Promise((r) => setTimeout(r, 700));
 mkdirSync('test-results', { recursive: true });

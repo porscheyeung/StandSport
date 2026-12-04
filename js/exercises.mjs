@@ -157,7 +157,20 @@ export const EXERCISES = {
       const stand = rest && upright(c, 25) && kneeAngle2(f) >= 160;
       if (stand) {
         sampleStanding(f, base, { slow: base.samples.length >= 25 });
-        base.jackRest = { l: lf.p[LM.lAnkle].x, r: lf.p[LM.rAnkle].x, hipX: c.hip.x };
+        base.jackRest = {
+          l: lf.p[LM.lAnkle].x, r: lf.p[LM.rAnkle].x,
+          yL: lf.p[LM.lAnkle].y, yR: lf.p[LM.rAnkle].y,
+          hipY: c.hip.y, hipX: c.hip.x, hopped: false,
+        };
+      }
+
+      if (!rest && base.jackRest && base.leg) {
+        const liftL = (base.jackRest.yL - lf.p[LM.lAnkle].y) / base.leg;
+        const liftR = (base.jackRest.yR - lf.p[LM.rAnkle].y) / base.leg;
+        const hipUp = (base.jackRest.hipY - c.hip.y) / base.leg;
+        if ((liftL >= 0.025 && liftR >= 0.025) || (Math.max(liftL, liftR) >= 0.035 && hipUp >= 0.025)) {
+          base.jackRest.hopped = true;
+        }
       }
 
       const saAvg = (armAvg - g.armZero) / (th.arm - g.armZero);
@@ -184,6 +197,10 @@ export const EXERCISES = {
 
       let p = Math.max(0, Math.min(sa, sl));
       if (p >= 1 && !wristsHigh) p = 0.92;
+      if (p >= 1 && base.jackRest && !base.jackRest.hopped) {
+        p = 0.82;
+        if (!fault) fault = '要雙腳一齊跳離地面，唔好貼地滑開';
+      }
       let tip = null;
       if (sa >= 1 && sl < 0.6) tip = '雙腳要一齊打開';
       else if (sl >= 1 && sa < 0.6) tip = '雙手要一齊舉高過頭';

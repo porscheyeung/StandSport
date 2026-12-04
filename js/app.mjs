@@ -408,8 +408,11 @@ $('boardClearAll').onclick = () => {
   renderModeControls();
 };
 
+let beginSeq = 0;
+
 // ---------- Game Lifecycle ----------
 function goHome() {
+  beginSeq++;
   clearTimers();
   stopLoop();
   camera.stopCamera();
@@ -420,6 +423,7 @@ function goHome() {
 }
 
 async function begin() {
+  const myBegin = ++beginSeq;
   ensureAudio();
   guidePlayer.stop();
   if (!SIM) {
@@ -441,19 +445,30 @@ async function begin() {
     try {
       if (!camera.active) await camera.startCamera(settings.camera);
     } catch (e) {
+      if (myBegin !== beginSeq || e?.name === 'CancelledError') {
+        camera.stopCamera();
+        return;
+      }
       const info = classifyCameraError(e);
       showMessage(info.title, info.html, [['再試', () => begin(), true], ['返回', goHome]]);
       return;
     }
-    if (screenPhase !== 'message') return;
+    if (myBegin !== beginSeq || screenPhase !== 'message') {
+      camera.stopCamera();
+      return;
+    }
     try {
       await modelP;
     } catch (e) {
+      if (myBegin !== beginSeq) return;
       console.error(e);
       showMessage('姿勢模型載入失敗', '請檢查網絡連線或離線快取，然後按「重試」。', [['重試', () => begin(), true], ['返回', goHome]]);
       return;
     }
-    if (screenPhase !== 'message') return;
+    if (myBegin !== beginSeq || screenPhase !== 'message') {
+      camera.stopCamera();
+      return;
+    }
   }
   startNewSession();
   startLoop();
@@ -499,7 +514,7 @@ function startNewSession() {
 }
 
 function updateOrientHint() {
-  const showHint = setup.players === 2 && window.innerWidth < 640 && window.innerHeight > window.innerWidth;
+  const showHint = setup.players === 2 && session?.phase === 'ready' && window.innerWidth < 640 && window.innerHeight > window.innerWidth;
   $('orientHint').classList.toggle('hidden', !showHint);
 }
 window.addEventListener('resize', updateOrientHint);
@@ -543,6 +558,7 @@ function runStep(poses, t, aspect) {
     if (prevPhase !== 'play') {
       banner('開始！', true);
       sfx.go();
+      updateOrientHint();
       later(() => { if (session?.phase === 'play') banner(''); }, 750);
       $('pauseBtn').classList.toggle('hidden', session.isHold);
       $('finishBtn').classList.remove('hidden');
@@ -572,7 +588,7 @@ function frame() {
     updateHud();
     return;
   }
-  runStep(det.poses, det.videoTime > 0 ? det.videoTime : t, det.aspect);
+  runStep(det.poses, t, det.aspect);
 }
 
 function renderReady(results) {
@@ -818,12 +834,13 @@ $('overlay').addEventListener('click', (ev) => {
 const BONES = [[11, 12], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28], [11, 13], [13, 15], [12, 14], [14, 16]];
 const JOINTS = [0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
 
-function drawLabel(text, xRight, yTop, bg, fg, size = 16) {
+function drawLabel(text, xRight, yTop, bg, fg, size = 16, stageW = 1000) {
   ctx.save();
   ctx.scale(-1, 1);
   ctx.font = `800 ${size}px system-ui, sans-serif`;
   const tw = ctx.measureText(text).width + 16, th = size + 12;
-  const lx = -xRight, ly = Math.max(4, yTop - th - 4);
+  const clampedRight = Math.min(stageW - 4, Math.max(tw + 4, xRight));
+  const lx = -clampedRight, ly = Math.max(4, yTop - th - 4);
   ctx.fillStyle = bg;
   ctx.beginPath();
   ctx.roundRect(lx, ly, tw, th, 8);
@@ -856,7 +873,7 @@ function draw(poses, results) {
     ctx.roundRect(x, y, w, h, 14);
     ctx.stroke();
     ctx.restore();
-    drawLabel(anyLost ? '按一下鎖定' : '旁觀（唔計）', x + w, y, 'rgba(11,15,23,0.78)', '#f0f5fc', 13);
+    drawLabel(anyLost ? '按一下鎖定' : '旁觀（唔計）', x + w, y, 'rgba(11,15,23,0.78)', '#f0f5fc', 13, g.rect.width);
   });
 
   results.forEach((r, i) => {
@@ -891,7 +908,8 @@ function draw(poses, results) {
     ctx.roundRect(x, y, w, h, 14);
     ctx.stroke();
     ctx.restore();
-    drawLabel(`已鎖定・${playerName(i)}`, x + w, y, good ? col : '#fbbf24', '#09110a', 14);
+    const lblText = g.rect.width < 420 ? playerName(i) : `已鎖定・${playerName(i)}`;
+    drawLabel(lblText, x + w, y, good ? col : '#fbbf24', '#09110a', g.rect.width < 420 ? 12 : 14, g.rect.width);
 
     if (settings.debug && r.m?.dbg) {
       const lines = [

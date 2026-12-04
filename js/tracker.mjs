@@ -89,20 +89,20 @@ export function createTracker({ zone = [0, 1], cfg = CONFIG, reacquire = false }
         .filter((x) => !taken.includes(x.index));
 
       if (lock) {
+        // Once a locked player has vanished beyond trackHoldSeconds, do NOT auto-match a bystander at the old spot
+        // (unless reacquire=true for single-person offline video replay). Require explicit click-to-relock via selectAt().
+        if (lock.lost && !reacquire) {
+          return { pose: null, index: -1, lost: true, ambiguous: lock.ambiguous };
+        }
         const matches = list
           .map((x) => ({ x, cost: matchScore(x.box) }))
           .filter((m) => Number.isFinite(m.cost))
           .sort((a, b) => a.cost - b.cost);
 
-        // If previously lost and multiple candidates are competing right at the lock spot, flag ambiguity
         if (matches.length >= 2 && (matches[1].cost - matches[0].cost) < 0.04) {
           return this.miss(t, { ambiguous: true });
         }
         if (matches.length >= 1) {
-          // If locked player was lost and candidate is far from previous size/pos, be conservative unless reacquire
-          if (lock.lost && matches[0].cost > 0.14 && !reacquire) {
-            return this.miss(t, { ambiguous: true });
-          }
           return this.accept(matches[0].x, t);
         }
         const res = this.miss(t);
@@ -136,7 +136,7 @@ export function assignPlayers(trackers, poses, t, { autoLocks = [], cfg = CONFIG
       // Let tr.update handle unlocking non-manual locks in pass 2
       return;
     }
-    if (!tr.locked) return;
+    if (!tr.locked || tr.lost) return;
     candidates.forEach((c) => {
       const cost = tr.matchCost(c.box);
       if (Number.isFinite(cost)) lockedPairs.push({ pi, c, cost });

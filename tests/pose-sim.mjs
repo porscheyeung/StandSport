@@ -256,7 +256,7 @@ export function squatJumpPose(k, { singleLeg = false, outTop = false, ...o } = {
 
 export const MOVES = {
   squat: (k, o = {}) => standing({ bend: 48 * k, ...o }),
-  jack: (k, o = {}) => standing({ arm: 12 + 158 * k, spread: 8 + 42 * k, ...o }),
+  jack: (k, o = {}) => standing({ arm: 12 + 158 * k, spread: 8 + 42 * k, jumpY: 0.065 * Math.sin(Math.min(1, Math.max(0, k)) * Math.PI), ...o }),
   kneeL: (k, o = {}) => standing({ liftL: k, airL: 0.14 * k, ...o }),
   kneeR: (k, o = {}) => standing({ liftR: k, airR: 0.14 * k, ...o }),
   crossCrunchL: (k, o = {}) => crossCrunchPose(k, { side: 'l', ...o }),

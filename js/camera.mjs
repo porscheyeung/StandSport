@@ -48,9 +48,11 @@ export function createCameraController(videoEl) {
   let landmarkerModel = '';
   let lastVideoTime = -1;
   let detectMs = 0;
+  let requestSeq = 0;
 
   async function startCamera(deviceId = '') {
     stopCamera();
+    const mySeq = ++requestSeq;
     const constraints = {
       facingMode: 'user',
       width: { ideal: 1280 },
@@ -58,28 +60,58 @@ export function createCameraController(videoEl) {
       frameRate: { ideal: 30 },
     };
     if (deviceId) constraints.deviceId = { exact: deviceId };
+    let acquired = null;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: constraints, audio: false });
+      acquired = await navigator.mediaDevices.getUserMedia({ video: constraints, audio: false });
     } catch (e) {
+      if (mySeq !== requestSeq) {
+        const err = new Error('Camera request cancelled');
+        err.name = 'CancelledError';
+        throw err;
+      }
       if (e.name === 'OverconstrainedError' && deviceId) {
         return startCamera('');
       }
       if (e.name === 'OverconstrainedError') {
-        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        acquired = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
       } else {
         throw e;
       }
     }
+    if (mySeq !== requestSeq) {
+      acquired?.getTracks().forEach((t) => t.stop());
+      const err = new Error('Camera request cancelled');
+      err.name = 'CancelledError';
+      throw err;
+    }
+    stream = acquired;
     videoEl.srcObject = stream;
     await videoEl.play().catch(() => {});
+    if (mySeq !== requestSeq) {
+      stopCamera();
+      const err = new Error('Camera request cancelled');
+      err.name = 'CancelledError';
+      throw err;
+    }
     if (!videoEl.videoWidth) {
-      await new Promise((resolve) => videoEl.addEventListener('loadedmetadata', resolve, { once: true }));
+      await new Promise((resolve) => {
+        const onMeta = () => resolve();
+        videoEl.addEventListener('loadedmetadata', onMeta, { once: true });
+        setTimeout(resolve, 4000);
+      });
+    }
+    if (mySeq !== requestSeq) {
+      stopCamera();
+      const err = new Error('Camera request cancelled');
+      err.name = 'CancelledError';
+      throw err;
     }
     lastVideoTime = -1;
     return stream;
   }
 
   function stopCamera() {
+    requestSeq++;
     if (stream) {
       stream.getTracks().forEach((t) => t.stop());
       stream = null;

@@ -156,7 +156,7 @@ export function createCompoundJumpCounter({ cfg = CONFIG, th = THRESHOLDS.squat_
     faultMsg: null,
   });
   let st = initState();
-  const s = { reps: 0, attempts: 0, lostSince: null, lost: false, lastT: null };
+  const s = { reps: 0, attempts: 0, lostSince: null, lost: false, lastT: null, lastValidPoseT: null };
 
   const resetCycle = (toState = 'idle') => {
     st = { ...initState(), state: toState };
@@ -169,13 +169,14 @@ export function createCompoundJumpCounter({ cfg = CONFIG, th = THRESHOLDS.squat_
     get lost() { return s.lost; },
     reset() {
       resetCycle('idle');
-      Object.assign(s, { reps: 0, attempts: 0, lostSince: null, lost: false, lastT: null });
+      Object.assign(s, { reps: 0, attempts: 0, lostSince: null, lost: false, lastT: null, lastValidPoseT: null });
     },
     interrupt() {
       resetCycle('idle');
       s.lostSince = null;
       s.lost = false;
       s.lastT = null;
+      s.lastValidPoseT = null;
     },
     update(m, t) {
       if (s.lastT !== null && t <= s.lastT) return [];
@@ -185,6 +186,10 @@ export function createCompoundJumpCounter({ cfg = CONFIG, th = THRESHOLDS.squat_
 
       if (!m || !m.ok || !m.phaseSignals) {
         if (s.lostSince === null) s.lostSince = t;
+        if (!['idle', 'rest'].includes(st.state) && s.lastValidPoseT !== null && t - s.lastValidPoseT > th.maxFrameGap) {
+          resetCycle('idle');
+          ev.push({ type: 'fault', t, msg: '起跳期間失去追蹤，請企穩再做' });
+        }
         if (!s.lost && t - s.lostSince >= cfg.lostSeconds) {
           s.lost = true;
           resetCycle('idle');
@@ -192,13 +197,15 @@ export function createCompoundJumpCounter({ cfg = CONFIG, th = THRESHOLDS.squat_
         }
         return ev;
       }
+      const validGap = s.lastValidPoseT === null ? 0 : t - s.lastValidPoseT;
+      s.lastValidPoseT = t;
       s.lostSince = null;
       if (s.lost) { s.lost = false; ev.push({ type: 'back', t }); }
 
-      // Cancel incomplete jump if frame gap is too large (> maxFrameGap) during active jump
-      if (dt > th.maxFrameGap && !['idle', 'rest'].includes(st.state)) {
+      // Cancel incomplete jump if frame gap or missing-pose gap exceeds maxFrameGap during active jump
+      if ((dt > th.maxFrameGap || validGap > th.maxFrameGap) && !['idle', 'rest'].includes(st.state)) {
         resetCycle('idle');
-        ev.push({ type: 'fault', t, msg: '畫面跳格，請企穩再做' });
+        ev.push({ type: 'fault', t, msg: '畫面跳格或追蹤中斷，請企穩再做' });
         return ev;
       }
 
@@ -383,11 +390,13 @@ export function createHoldCounter({ cfg = CONFIG } = {}) {
     get lost() { return s.lost; },
     get state() { return s.state; },
     reset() { s = init(); },
-    // Pausing or switching tab ends an active hold segment while preserving verified seconds
+    // Pausing, switching tab, or exceeding no-start timeout ends the hold segment cleanly while preserving verified seconds
     endNow(reason = '已暫停或離開分頁', t = s.lastT ?? 0) {
       const ev = [];
-      if (s.state === 'holding') endSegment(reason, t, ev);
-      else if (s.state === 'acquiring') { s.state = 'waiting'; s.acquireSince = null; }
+      if (s.state !== 'ended') {
+        s.acquireSince = null;
+        endSegment(reason, t, ev);
+      }
       s.lastValidT = null;
       return ev;
     },

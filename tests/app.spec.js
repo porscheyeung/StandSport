@@ -62,11 +62,11 @@ test('首頁規格：10 款動作齊全、分類切換正常、按鈕零 emoji�
   });
   expect(emojiFound).toEqual([]);
 
-  // 主要操作按鈕尺寸 >= 44x44
-  for (const id of ['#startBtn', '#boardBtn', '#settingsBtn']) {
+  // 所有主要操作按鈕（含教學示範控制）尺寸 >= 44x44
+  for (const id of ['#startBtn', '#boardBtn', '#settingsBtn', '#guideToggleBtn', '#guideReplayBtn']) {
     const box = await page.locator(id).boundingBox();
-    expect(box.height).toBeGreaterThanOrEqual(44);
-    expect(box.width).toBeGreaterThanOrEqual(44);
+    expect(box.height, `${id} height`).toBeGreaterThanOrEqual(44);
+    expect(box.width, `${id} width`).toBeGreaterThanOrEqual(44);
   }
 
   // 分類切換
@@ -201,6 +201,29 @@ test('鏡頭錯誤處理：權限拒絕／找不到鏡頭／被佔用皆有清�
     await expect(page.locator('#msgTitle')).toHaveText(title, { timeout: 20000 });
     await expect(page.getByRole('button', { name: '再試' })).toBeVisible();
   }
+});
+
+test('延遲取得鏡頭權限時返回首頁：晚到串流必須立即停止，不可留在首頁運行', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__trackState = 'none';
+    navigator.mediaDevices.getUserMedia = () => new Promise((resolve) => {
+      window.__resolveCam = () => {
+        const track = { readyState: 'live', stop() { this.readyState = 'ended'; window.__trackState = 'ended'; } };
+        window.__trackState = 'live';
+        resolve({ getTracks: () => [track] });
+      };
+    });
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: '開始運動' }).click();
+  await expect(page.locator('#message')).toBeVisible();
+  await page.getByRole('button', { name: '返回' }).click();
+  await expect(page.locator('#home')).toBeVisible();
+  await page.evaluate(() => window.__resolveCam());
+  await page.waitForTimeout(150);
+  expect(await page.evaluate(() => window.__trackState)).toBe('ended');
+  expect(await page.evaluate(() => document.querySelector('#video').srcObject)).toBeNull();
+  await expect(page.locator('#home')).toBeVisible();
 });
 
 test('四種視窗尺寸版面（1440x900、1366x768、390x844、320x640、844x390）：無橫向溢出、比分不遮蓋', async ({ page }) => {

@@ -55,3 +55,21 @@
 
 ### 4. 舊專案隔離驗證
 - `/home/workspace/sport/` 全程未作任何改動。
+
+## 第 2 輪（重做 1）修正與驗證摘要
+
+針對第 1 輪 Sol 與 Opus 兩位驗收員指出的 6 項必修及 4 項介面／工具改善逐一修正並新增自動化回歸：
+
+1. **延遲鏡頭授權串流釋放（`js/camera.mjs`、`js/app.mjs`）**：加入 `requestSeq` 與 `beginSeq` 取消序號；於載入畫面按返回或離頁時，晚到的 `getUserMedia` 串流會即時 `stop()` 所有 tracks 且不掛載到 `<video>`。已加入 Playwright 專項回歸測試通過。
+2. **統一單調時鐘（`js/app.mjs`）**：遊戲幀、暫停、分頁切換與點擊重鎖全部統一採用同一 `performance.now() / 1000` 時鐘（`video.currentTime` 只作影格去重），消除停駐首頁後開鏡暫停忽略影像幀的問題。
+3. **耐力模式 10 秒未開始自動結算（`js/counter.mjs`、`js/session.mjs`）**：`endNow()` 在 `waiting` / `acquiring` 階段亦可強制結束為 `ended`（`逾時未開始`），已補單元測試通過。
+4. **深蹲跳無姿勢空檔攔截（`js/counter.mjs`）**：分開追蹤 `lastValidPoseT`，活動階段若連續失去有效姿勢超過 `maxFrameGap`（`0.12s`）立即取消該次跳躍。已補 0.20 秒空姿勢序列反例通過。
+5. **失蹤後不自動由原位旁人接替（`js/tracker.mjs`）**：玩家失蹤（`lost=true`）後不再自動配對原位新身影（`reacquire=true` 離線重播模式除外），必須點擊重鎖並完成重新校準。已補同體型原位替換反例通過。
+6. **開合跳防雙腳貼地橫滑（`js/exercises.mjs`）**：每次 `rest` 記錄基準高度並要求開程具雙腳離地／髖部向上彈跳證據；雙腳全程貼地橫滑三級皆為 `0`，同時舊真人片 `jack_burpee.json` 三級維持 `6／6／6`。
+7. **介面與測試工具優化（`css/style.css`、`js/app.mjs`、`tools/serve.mjs`）**：移除單雙人選擇鈕雙層邊框、教學控制按鈕升至 `≥ 44×44 px`、320px 雙人畫面標籤邊界夾緊且比賽階段隱藏橫屏提示條避免重疊、改用靜音 Node 靜態伺服器消除 `BrokenPipeError`。
+
+- **第 2 輪全套結果**：
+  - `npm run test:unit`：**22／22 通過**（1.86 秒）
+  - `npm run test:e2e`：**16／16 通過**（25.0 秒，零錯誤日誌）
+  - `npm run test:real`（Full 模型）：**5／5 通過**（`squat [5]`、`squat2p [5,3]`、`knees [4]`、`squat_hold 7.0s`、`single_leg_balance 7.1s`），全部**零外連**。
+
