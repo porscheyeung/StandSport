@@ -52,6 +52,9 @@ test('首頁規格：10 款動作齊全、分類切換正常、按鈕零 emoji�
   await expect(page.locator('#exGrid')).toContainText('對角出拳');
   await expect(page.locator('#exGrid')).toContainText('深蹲跳');
 
+  // 預設難度應為「輕鬆」（easy）
+  await expect(page.locator('input[name=level][value="easy"]')).toBeChecked();
+
   // 普通載入（無 ?sim）不應暴露測試注入 API
   expect(await page.evaluate(() => typeof window.__standSport)).toBe('undefined');
 
@@ -166,6 +169,41 @@ test('鎖定離開不轉追旁人；點擊畫面重鎖後須校準再計分', as
   await page.mouse.click(box.x + box.width * 0.78, box.y + box.height * 0.58);
   await driveSync(page, [{ move: 'squat', segments: [[0, 0.7], ...reps(2), [0, 0.2]], opts: by }]);
   expect(await page.evaluate(() => window.__standSport.scores)).toEqual([3]);
+});
+
+test('v1.1 自動重鎖、除錯骨架狀態與過度轉身提示（A3/A7/C5）', async ({ page }) => {
+  await setupGame(page, { ex: 'squat', mode: 'free', level: 'easy' });
+  await driveSync(page, [{ move: 'squat', segments: [...READY, ...reps(2), [0, 0.2], [null, 2.0]] }]);
+  expect(await page.evaluate(() => window.__standSport.scores)).toEqual([2]);
+  expect(await page.evaluate(() => window.__standSport.lost)).toEqual([true]);
+  // 玩家返回企直 1.6 秒（自動重鎖 0.9s + 企直校準 0.45s）再做 2 下 -> 保留 2 分並升至 4 分
+  await driveSync(page, [{ move: 'squat', segments: [[0, 1.7], ...reps(2), [0, 0.2]] }]);
+  expect(await page.evaluate(() => window.__standSport.lost)).toEqual([false]);
+  expect(await page.evaluate(() => window.__standSport.scores)).toEqual([4]);
+
+  // 過度側身（>60°）在開合跳時顯示「請面向鏡頭」
+  await setupGame(page, { ex: 'jack', mode: 'free', level: 'easy' });
+  await driveSync(page, [{ move: 'jack', segments: READY }]);
+  await page.evaluate(async () => {
+    const sim = await import('/tests/pose-sim.mjs');
+    const lm = sim.standing();
+    // Construct 72-degree rotated world + 2D pose
+    const rad = (72 * Math.PI) / 180, cos = Math.cos(rad), sin = Math.sin(rad);
+    const hx = (lm[23].x + lm[24].x) / 2, hy = (lm[23].y + lm[24].y) / 2;
+    const rotLm = lm.map((p, i) => {
+      const dx = p.x - 0.5, dy = p.y - hy, dz = i === 0 ? -0.045 : 0;
+      return { x: 0.5 + dx * cos + dz * sin, y: hy + dy, z: -dx * sin + dz * cos, visibility: 0.9 };
+    });
+    const rotW = lm.map((p, i) => {
+      const dx = p.x - hx, dy = p.y - hy, dz = i === 0 ? -0.045 : 0;
+      return { x: (dx * cos + dz * sin) * 2.1, y: dy * 2.1, z: (-dx * sin + dz * cos) * 2.1 };
+    });
+    let t = window.__simT;
+    for (let i = 0; i < 15; i++) { t += 1 / 30; window.__standSport.step([{ lm: rotLm, world: rotW }], t, 1); }
+    window.__simT = t;
+  });
+  expect(await page.evaluate(() => window.__standSport.turnHints[0])).toContain('請面向鏡頭');
+  await expect(page.locator('#toast0')).toContainText('請面向鏡頭');
 });
 
 test('暫停凍結計數、Esc 返回、儲存隔離不破壞舊版 sport-arena: 資料', async ({ page }) => {

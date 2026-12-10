@@ -8,7 +8,7 @@ import { EXERCISES, EXERCISE_ORDER } from '../js/exercises.mjs';
 import { createPlayer } from '../js/player.mjs';
 import { createSession } from '../js/session.mjs';
 import { createStorage } from '../js/storage.mjs';
-import { assignPlayers, createTracker } from '../js/tracker.mjs';
+import { assignPlayers, createTracker, dedupePoses } from '../js/tracker.mjs';
 import {
   altReps, balancePose, crossCrunchPose, crossPunchPose, reps,
   sideLungePose, squatJumpPose, standing, timeline, windmillPose,
@@ -384,29 +384,192 @@ test('追蹤與分區：同一 pose 不雙計；交叉歧義暫停；離開不�
   const rSingle = assignPlayers([t0, t1], [pLeft], 1.2);
   assert.equal(rSingle.filter((r) => r.index >= 0).length, 1);
 
-  // Player leaves, bystander enters elsewhere -> player stays lost, bystander not auto-locked
+  // Player leaves for 2s -> lost; returning/replacement person squatting without standing to recalibrate scores 0,
+  // auto-relocks after ~0.9s with needsRecal=true, and manual click-to-relock still works immediately
   const bystander = { lm: standing({ cx: 0.2, s: 0.7 }), world: null };
   const sess = createSession({ exercise: 'squat', playerCount: 1, mode: 'free' });
   let t = 0;
   for (let i = 0; i < 160; i++) { t += 1 / 30; sess.step([{ lm: standing({ cx: 0.65, s: 0.7 }), world: null }], t); }
   assert.equal(sess.phase, 'play');
-  // Player leaves for 2s -> same-sized bystander stands at the EXACT same position and squats -> still lost & 0 score!
   for (let i = 0; i < 65; i++) {
     t += 1 / 30;
     sess.step([], t);
   }
   assert.equal(sess.players[0].tracker.lost, true);
+  // Continuous squatting person does NOT score without standing upright to recalibrate
   for (let i = 0; i < 45; i++) {
     t += 1 / 30;
     const k = i < 15 ? i / 15 : i < 25 ? 1 : Math.max(0, 1 - (i - 25) / 15);
     sess.step([{ lm: standing({ cx: 0.65, s: 0.7, bend: 48 * k }), world: null }], t);
   }
-  assert.equal(sess.players[0].score, 0, '失蹤後原位替換玩家未經點擊重鎖不應得分');
-  assert.equal(sess.players[0].tracker.lost, true);
+  assert.equal(sess.players[0].score, 0, '失蹤後重鎖未完成企直校準前不應得分');
+  assert.equal(sess.players[0].needsRecal, true, '自動重鎖後必須先重新校準');
   // Click to relock bystander -> triggers recalibration
   const changed = sess.selectAt(0.2, 0.55, [bystander], t);
   assert.deepEqual(changed, [0]);
-  assert.equal(sess.players[0].needsRecal, true, '重鎖後必須先重新校準');
+  assert.equal(sess.players[0].needsRecal, true, '手動重鎖後必須先重新校準');
+});
+
+test('v1.1 追蹤穩定性（A1/A2）：軀幹配對在 30fps 及 5fps 開合跳／風車／深蹲跳不失鎖；重疊雙骨架去重且不永久 lost', () => {
+  // 5fps Jumping Jack: full arm raise + wide leg spread must NOT lose lock
+  for (const fps of [30, 5]) {
+    const jackFrames = timeline('jack', [[0, 0.4], ...reps(5, 0.5, 0.5, 1, 0.2), [0, 0.4]], { fps });
+    const r = runPlayer('jack', jackFrames, { level: 'easy' });
+    assert.equal(r.pl.tracker.lost, false, `jack ${fps}fps 不應失鎖`);
+    assert.equal(r.score, 5, `jack ${fps}fps 應計 5 下`);
+  }
+  // 5fps Windmill: deep bend + arm reach must NOT lose lock
+  for (const fps of [30, 5]) {
+    const wmFrames = timeline('windmillL', [[0, 0.4], ...altReps(2, 'windmillL', 'windmillR', 0.6, 0.6, 1), [0, 0.4]], { fps });
+    const r = runPlayer('windmill', wmFrames, { level: 'easy', moveForWarmup: () => windmillPose(0) });
+    assert.equal(r.pl.tracker.lost, false, `windmill ${fps}fps 不應失鎖`);
+    assert.equal(r.score, 4, `windmill ${fps}fps 應計 4 下`);
+  }
+  // 5fps Squat must NOT lose lock
+  const sq5 = runPlayer('squat', timeline('squat', [[0, 0.4], ...reps(5, 0.6, 0.6, 1, 0.2), [0, 0.4]], { fps: 5 }), { level: 'easy' });
+  assert.equal(sq5.pl.tracker.lost, false, 'squat 5fps 不應失鎖');
+  assert.equal(sq5.score, 5, 'squat 5fps 應計 5 下');
+
+  // Overlapping duplicate skeletons (same person detected twice by MediaPipe) -> deduped, never lost, no double count
+  const dupLm = (lm) => lm.map((p) => ({ x: p.x + 0.015, y: p.y + 0.012, z: p.z, visibility: Math.max(0.2, (p.visibility ?? 0.99) * 0.72) }));
+  const ded = dedupePoses([
+    { lm: standing({ cx: 0.5, visibility: 0.95 }), world: null },
+    { lm: dupLm(standing({ cx: 0.5, visibility: 0.95 })), world: null },
+  ]);
+  assert.equal(ded.length, 1, '同人重疊雙骨架應去重為 1');
+  assert.deepEqual(ded[0].absorbed, [1]);
+
+  const plDup = createPlayer({ exercise: 'squat', level: 'standard' });
+  let t = 0;
+  for (let i = 0; i < 15; i++) {
+    t += 1 / 30;
+    const baseLm = standing({ cx: 0.5 });
+    plDup.update([{ lm: baseLm, world: null }, { lm: dupLm(baseLm), world: null }], t, 1, 'ready');
+  }
+  plDup.resetForPlay();
+  const sqSeq = timeline('squat', [[0, 0.2], ...reps(4), [0, 0.2]]);
+  for (const fr of sqSeq) {
+    const r = plDup.update([{ lm: fr.lm, world: null }, { lm: dupLm(fr.lm), world: null }], t + fr.t, 1, 'play');
+    assert.equal(r.lost, false, '重疊雙骨架不可令鎖定變 lost');
+  }
+  assert.equal(plDup.score, 4, '重疊雙骨架應準確計 4 下、不重複計分');
+
+  // Ambiguous frame skips frame without immediately permanently losing lock
+  const tr = createTracker();
+  tr.update([{ lm: standing({ cx: 0.5 }), world: null }], 1.0);
+  const amb = tr.miss(1.05, { ambiguous: true });
+  assert.equal(amb.lost, false, '單幀曖昧不可即時永久 lost');
+  assert.equal(amb.trackState, 'grace');
+  const rec = tr.update([{ lm: standing({ cx: 0.5 }), world: null }], 1.1);
+  assert.equal(rec.lost, false);
+  assert.equal(rec.index, 0);
+});
+
+test('v1.1 自動重鎖與防旁人搶位（A3）：離開 2 秒回來自動重鎖保留分數；鎖定者在場時旁人走近不可搶位', () => {
+  // 1. Solo leaves 2s and returns -> auto-relocks (~0.9s), recalibrates (~0.45s), keeps score and continues
+  const sess = createSession({ exercise: 'squat', level: 'standard', playerCount: 1, mode: 'free' });
+  let t = 0;
+  const stepPose = (poses, frames = 1) => {
+    for (let i = 0; i < frames; i++) { t += 1 / 30; sess.step(poses, t); }
+  };
+  stepPose([{ lm: standing({ cx: 0.5 }), world: null }], 150); // ready + countdown -> play
+  assert.equal(sess.phase, 'play');
+  // Score 2 squats
+  for (const fr of timeline('squat', [[0, 0.1], ...reps(2), [0, 0.1]])) {
+    stepPose([{ lm: fr.lm, world: null }]);
+  }
+  assert.equal(sess.players[0].score, 2);
+  // Leave completely for 2.0s -> lost
+  stepPose([], 62);
+  assert.equal(sess.players[0].tracker.lost, true);
+  // Return and stand straight for 1.6s (0.9s auto-relock + 0.45s recalibration)
+  stepPose([{ lm: standing({ cx: 0.5 }), world: null }], 50);
+  assert.equal(sess.players[0].tracker.lost, false, '返回後應自動重新鎖定');
+  assert.equal(sess.players[0].needsRecal, false, '企直半秒後應完成重新校準');
+  assert.equal(sess.players[0].score, 2, '自動重鎖應保留原本分數');
+  // Do 2 more squats -> total 4
+  for (const fr of timeline('squat', [[0, 0.1], ...reps(2), [0, 0.2]])) {
+    stepPose([{ lm: fr.lm, world: null }]);
+  }
+  assert.equal(sess.players[0].score, 4, '自動重鎖後可繼續計分到 4');
+
+  // 2. Bystander walks to center while locked player is STILL in frame -> CANNOT steal lock or score
+  const sessBy = createSession({ exercise: 'squat', level: 'standard', playerCount: 1, mode: 'free' });
+  t = 0;
+  for (let i = 0; i < 150; i++) {
+    t += 1 / 30;
+    sessBy.step([{ lm: standing({ cx: 0.68, s: 0.72 }), world: null }], t);
+  }
+  assert.equal(sessBy.phase, 'play');
+  // Locked player stands still at cx=0.68 while bystander walks right to center (0.50 -> 0.54) and squats 3 times!
+  const bySquats = timeline('squat', [[0, 0.1], ...reps(3, 0.35, 0.35), [0, 0.2]], { opts: { cx: 0.50, s: 0.75 } });
+  for (const fr of bySquats) {
+    t += 1 / 30;
+    sessBy.step([
+      { lm: fr.lm, world: null }, // bystander put first in array to test order-independence
+      { lm: standing({ cx: 0.68, s: 0.72 }), world: null },
+    ], t);
+  }
+  assert.equal(sessBy.players[0].score, 0, '鎖定者在場時旁人走到中間深蹲不可搶位得分');
+  assert.equal(sessBy.players[0].tracker.lost, false);
+});
+
+test('v1.1 遮擋寬限（A4）、寬鬆取景與提示延遲（A5）、耐力短暫失姿寬限（B2）', () => {
+  // A4: 0.50s occlusion mid-squat (<= 0.70s) preserves rep progress; 0.90s cancels rep
+  const makeMidOccSquat = (occSecs) => {
+    const out = [];
+    let t = 0;
+    const add = (lm, n = 1) => { for (let i = 0; i < n; i++) { t += 1 / 30; out.push({ t, lm }); } };
+    add(standing(), 10);
+    for (let i = 1; i <= 15; i++) add(standing({ bend: 48 * (i / 15) }));
+    add(standing({ bend: 48 }), 3);
+    add(null, Math.round(occSecs * 30));
+    for (let i = 15; i >= 0; i--) add(standing({ bend: 48 * (i / 15) }));
+    add(standing(), 10);
+    return out;
+  };
+  assert.equal(runPlayer('squat', makeMidOccSquat(0.50)).score, 1, '≤0.6s 短暫遮擋應保留該下進度');
+  assert.equal(runPlayer('squat', makeMidOccSquat(0.90)).score, 0, '>0.7s 長時間遮擋應取消該下且不補計');
+
+  // A5: Calibration strict (vis 0.36 fails ready) vs Play lenient (vis 0.36 succeeds) + hint delay > 0.5s
+  const pl = createPlayer({ exercise: 'squat', level: 'easy' });
+  const lowVisPose = standing();
+  lowVisPose[27].visibility = 0.36; lowVisPose[28].visibility = 0.36;
+  const rReady = pl.update([{ lm: lowVisPose, world: null }], 0.1, 1, 'ready');
+  assert.equal(rReady.m.ok, false, '校準階段腳踝可見度 0.36 應嚴格拒絕');
+  // Calibrate with good pose then play with 0.36 ankle visibility
+  let t = 0.2;
+  for (let i = 0; i < 15; i++) { t += 1 / 30; pl.update([{ lm: standing(), world: null }], t, 1, 'ready'); }
+  pl.resetForPlay();
+  for (const fr of timeline('squat', [[0, 0.2], ...reps(2), [0, 0.2]])) {
+    const lm = fr.lm.map((p, idx) => (idx === 27 || idx === 28 ? { ...p, visibility: 0.36 } : p));
+    pl.update([{ lm, world: null }], t + fr.t, 1, 'play');
+  }
+  assert.equal(pl.score, 2, '遊戲中腳踝可見度 0.36 應仍可準確計數');
+  // Missing hint delay: at 0.30s continuous missing -> delayedHint is null; at 0.65s -> delayedHint shown
+  const badPose = standing();
+  for (const j of [25, 26, 27, 28, 29, 30, 31, 32]) badPose[j].visibility = 0.05;
+  let lastRes = null;
+  const tStart = t + 5;
+  for (let i = 1; i <= 9; i++) lastRes = pl.update([{ lm: badPose, world: null }], tStart + i / 30, 1, 'play');
+  assert.equal(lastRes.delayedHint, null, '缺失未達 0.5 秒不應顯示提示');
+  for (let i = 10; i <= 24; i++) lastRes = pl.update([{ lm: badPose, world: null }], tStart + i / 30, 1, 'play');
+  assert.ok(lastRes.delayedHint, '連續缺失超過 0.5 秒後應顯示提示');
+
+  // B2: Hold exercises brief bad posture (0.30s < 0.45s) recovers without stopping AND without crediting bad interval
+  for (const [ex, goodFn, warmFn] of [
+    ['squat_hold', () => standing({ bend: 46 }), () => standing({ bend: 0 })],
+    ['single_leg_balance', () => balancePose(1, { side: 'l' }), () => standing({ armsOut: true })],
+  ]) {
+    const frames = [];
+    let th = 0;
+    for (let i = 0; i < 70; i++) { th += 1 / 30; frames.push({ t: th, lm: goodFn() }); } // ~0.25 acq + ~2.08s hold
+    for (let i = 0; i < 9; i++) { th += 1 / 30; frames.push({ t: th, lm: warmFn() }); }  // 0.30s brief wobble
+    for (let i = 0; i < 60; i++) { th += 1 / 30; frames.push({ t: th, lm: goodFn() }); } // +2.0s hold
+    const r = runPlayer(ex, frames, { moveForWarmup: warmFn });
+    assert.equal(r.pl.counter.ended, false, `${ex} 0.30s 短暫失姿不應停錶`);
+    assert.ok(r.score >= 3.8 && r.score <= 4.25, `${ex} 寬限時間不計秒（預期約 4.0s，實得 ${r.score}）`);
+  }
 });
 
 test('回合與結算：倒數失姿退回預備；目標同幀達標判平手；雙人耐力一方失姿另一方繼續；只結算一次', () => {

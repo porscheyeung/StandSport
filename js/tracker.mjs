@@ -80,12 +80,14 @@ export function createTracker({ zone = [0, 1], cfg = CONFIG, reacquire = false }
     const dx = Math.abs(b.torsoCx - lock.torsoCx);
     const dy = Math.abs(b.torsoCy - lock.torsoCy);
     const dt = t != null ? Math.max(1 / 30, Math.min(2.0, t - lock.seenT)) : 1 / 30;
-    const dtScale = 1 + Math.min(2.2, Math.max(0, dt - 0.05) * 4.5);
+    // Allow generous vertical tolerance for low-FPS squats/jumps/bends while keeping horizontal jump tight against bystanders.
+    const dtScaleX = 1 + Math.min(0.65, Math.max(0, dt - 0.06) * 1.5);
+    const dtScaleY = 1 + Math.min(1.4, Math.max(0, dt - 0.05) * 3.5);
     const baseSize = Math.max(0.06, lock.torsoSize);
-    const maxDx = Math.max(cfg.trackMatchMin ?? 0.14, baseSize * 1.05) * dtScale;
-    const maxDy = Math.max(cfg.trackMatchMin ?? 0.14, baseSize * 1.25) * dtScale;
+    const maxDx = Math.max(0.12, baseSize * 0.65) * dtScaleX;
+    const maxDy = Math.max(cfg.trackMatchMin ?? 0.14, baseSize * 1.10) * dtScaleY;
     const sizeRatio = b.torsoSize / baseSize;
-    if (dx > maxDx || dy > maxDy || sizeRatio <= 0.38 || sizeRatio >= 2.6) return Infinity;
+    if (dx > maxDx || dy > maxDy || sizeRatio <= 0.40 || sizeRatio >= 2.5) return Infinity;
     return Math.hypot(dx, dy) + Math.abs(1 - sizeRatio) * 0.12;
   }
 

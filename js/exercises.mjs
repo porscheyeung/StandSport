@@ -762,14 +762,31 @@ export const EXERCISES = {
       const wideStance = f.w && w3 > 0.2 ? wideStance3 : (wideStance2 || wideStance3);
 
       const straight = kLStraight >= 154 && kRStraight >= 154 && upright(c, 22) && wideStance;
-      if (straight) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+      if (straight) {
+        sampleStanding(f, base, { slow: base.samples.length >= 25 });
+        if (stanceW3 && stanceW3 > 0.15) {
+          const a = base.samples.length >= 25 ? 0.06 : 0.22;
+          base.stanceW3 = base.stanceW3 == null ? stanceW3 : base.stanceW3 + a * (stanceW3 - base.stanceW3);
+          const l3 = getLeg3Ref(f, base);
+          if (l3) base.leg3 = l3;
+        }
+      }
 
       const refStance = Math.max(base.stanceW || stanceW, 0.12);
       const refHipX = base.hipX ?? ((P[LM.lAnkle].x + P[LM.rAnkle].x) / 2);
       const drop = base.leg ? (c.hip.y - base.hipY) / base.leg : 0;
       const dL = footDrift(lf, base, 0), dR = footDrift(lf, base, 1);
       const lAnkOk = seen(lf, LM.lAnkle, 0.42), rAnkOk = seen(lf, LM.rAnkle, 0.42);
-      const feetSlid = (lAnkOk && dL.ok && dL.dx > g.maxFootSlide) || (rAnkOk && dR.ok && dR.dx > g.maxFootSlide);
+      let feetSlid = false;
+      if (f.w && base.stanceW3 && stanceW3 && base.feet?.[0]?.ankle && base.feet?.[1]?.ankle && base.leg) {
+        const baseMidX = (base.feet[0].ankle.x + base.feet[1].ankle.x) / 2;
+        const curMidX = (lf.p[LM.lAnkle].x + lf.p[LM.rAnkle].x) / 2;
+        const midShift = Math.abs(curMidX - baseMidX) / base.leg;
+        const stanceDiff = Math.abs(stanceW3 - base.stanceW3) / (base.leg3 || 0.8);
+        feetSlid = midShift > g.maxFootSlide || stanceDiff > g.maxFootSlide;
+      } else {
+        feetSlid = (lAnkOk && dL.ok && dL.dx > g.maxFootSlide) || (rAnkOk && dR.ok && dR.dx > g.maxFootSlide);
+      }
       const feetLifted = estimateFootAir(lf, base, 0) > g.maxFootAir || estimateFootAir(lf, base, 1) > g.maxFootAir;
 
       let fault = null;
@@ -970,17 +987,20 @@ export const EXERCISES = {
 
       const ln = leanAngle(c);
       const outTop = lf.p[LM.nose].y < 0.01;
-      const lAnkOk = seen(lf, LM.lAnkle, 0.40), rAnkOk = seen(lf, LM.rAnkle, 0.40);
+      const lAnkOk = seen(lf, LM.lAnkle, 0.32), rAnkOk = seen(lf, LM.rAnkle, 0.32);
       const lAir = airL >= th.air;
       const rAir = airR >= th.air;
-      const bothAir = lAir && rAir && hipRise >= th.hipRise && !outTop;
-      const singleFootAir = lAnkOk && rAnkOk && (lAir !== rAir) && Math.abs(airL - airR) >= th.air * 0.6;
+      const bothAir = (lAnkOk || rAnkOk)
+        && (!lAnkOk || lAir) && (!rAnkOk || rAir)
+        && hipRise >= th.hipRise && !outTop;
+      const singleFootAir = seen(lf, LM.lAnkle, 0.40) && seen(lf, LM.rAnkle, 0.40)
+        && (lAir !== rAir) && Math.abs(airL - airR) >= th.air * 0.6;
       const hipMovingUp = base.prevHipY != null ? (base.prevHipY - c.hip.y) > 0.002 : false;
       base.prevHipY = c.hip.y;
 
       const settled = grounded && k2 >= g.restKnee && Math.abs(drop) <= g.restDrop && upright(c, 25);
       const bottom = squatP >= 1 && grounded && ln <= g.leanMax;
-      const takeoff = k2 >= g.takeoffKnee && (hipMovingUp || hipRise > 0 || (airL > 0.015 && airR > 0.015));
+      const takeoff = k2 >= g.takeoffKnee && (hipMovingUp || hipRise > 0 || ((!lAnkOk || airL > 0.015) && (!rAnkOk || airR > 0.015)));
 
       const sizeMsg = standingSize(f);
       return {
