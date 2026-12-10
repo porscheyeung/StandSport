@@ -220,7 +220,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, label:has(> inp
   background: repeating-linear-gradient(to bottom, rgba(255, 255, 255, 0.45) 0 10px, transparent 10px 20px);
   pointer-events: none;
 }
-body.solo #divider, body.solo #pp1, body.solo #meter1, body.solo #ready1, body.solo #toast1 { display: none !important; }
+body.solo #divider, body.solo #pp1, body.solo #meter1, body.solo #ready1, body.solo #toast1, body.solo #debug1 { display: none !important; }
 
 .orient-hint {
   position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); z-index: 9;
@@ -315,6 +315,25 @@ body.solo .ready.lane0 { left: 50%; transform: translateX(-50%); max-width: min(
 .ready.done .ring { background: var(--ok); }
 .ready.done { border-color: var(--ok); }
 .ready p { margin: 0; font-size: 14px; font-weight: 700; color: var(--text); }
+
+/* Debug Info Panel (non-overlapping fixed HUD overlay) */
+.debug-panel {
+  position: absolute; top: 146px; z-index: 6;
+  padding: 8px 10px; border-radius: 10px;
+  background: rgba(11, 15, 23, 0.86); backdrop-filter: blur(6px);
+  border: 1px solid var(--line-strong);
+  color: #e6f0fc; font-size: 12px; font-weight: 700; line-height: 1.4;
+  max-width: min(290px, calc(50% - 54px));
+  max-height: calc(100% - 220px); overflow: hidden;
+  pointer-events: none; font-variant-numeric: tabular-nums;
+  display: flex; flex-direction: column; gap: 2px;
+}
+.debug-panel.lane0 { left: 44px; }
+.debug-panel.lane1 { right: 44px; text-align: right; }
+body.solo .debug-panel.lane0 { left: auto; right: 14px; max-width: min(310px, calc(100% - 54px)); }
+.debug-panel .dbg-row { white-space: normal; word-break: break-word; }
+.debug-panel .dbg-head { color: var(--accent); }
+.debug-panel .dbg-warn { color: var(--warn); }
 
 /* Toast */
 .toast {
@@ -429,6 +448,11 @@ dialog h2 { margin: 0 0 14px; font-size: 20px; }
   .meter { height: 150px; width: 14px; }
   .meter .line span { display: none; }
   .ready { bottom: 12px; max-width: 46vw; padding: 8px 10px; gap: 8px; }
+  .debug-panel { top: 126px; font-size: 11px; line-height: 1.35; padding: 6px 8px; max-height: calc(100% - 200px); }
+  body:not(.solo) .debug-panel { top: 184px; max-width: calc(50% - 40px); max-height: calc(100% - 256px); }
+  .debug-panel.lane0 { left: 34px; }
+  .debug-panel.lane1 { right: 34px; }
+  body.solo .debug-panel.lane0 { left: auto; right: 8px; max-width: min(260px, calc(100% - 48px)); }
   .ready p { font-size: 12px; }
   .ring { width: 36px; height: 36px; }
   .ring b { width: 26px; height: 26px; font-size: 11px; }
@@ -450,6 +474,7 @@ dialog h2 { margin: 0 0 14px; font-size: 20px; }
   .center-box { padding: 4px 12px; }
   #timer { font-size: 22px; }
   .controls { padding: 6px 10px; }
+  .debug-panel { top: 96px; font-size: 11px; line-height: 1.3; padding: 5px 8px; max-height: calc(100% - 150px); }
   .controls .btn { min-height: 44px; padding: 6px 10px; font-size: 13px; }
   .grow { display: none; }
 }

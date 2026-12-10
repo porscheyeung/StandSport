@@ -40,6 +40,29 @@ const TRACK_STATE_LABELS = {
   lost: '已失鎖',
   unlocked: '搜尋中',
 };
+const COUNTER_STATE_LABELS = {
+  idle: '待機',
+  rest: '準備位',
+  moving: '動作中',
+  peak: '已到位',
+  returning: '回位中',
+  lost: '已失鎖',
+  waiting: '待就位',
+  acquiring: '確認姿勢',
+  holding: '計時中',
+  ended: '已結束',
+  descending: '下蹲中',
+  bottom: '蹲底',
+  takeoff: '起跳',
+  airborne: '騰空',
+  landing: '落地',
+};
+function fmtCounterState(raw) {
+  if (!raw) return '待機';
+  const parts = String(raw).split('/');
+  const map = (s) => COUNTER_STATE_LABELS[s] || s;
+  return parts.length === 2 ? `左${map(parts[0])}／右${map(parts[1])}` : map(parts[0]);
+}
 const JOINT_NAMES = {
   0: '頭', 11: '左膊', 12: '右膊', 13: '左踭', 14: '右踭', 15: '左手', 16: '右手',
   23: '左髖', 24: '右髖', 25: '左膝', 26: '右膝', 27: '左踝', 28: '右踝',
@@ -63,7 +86,7 @@ const ctx = canvas.getContext('2d');
 const camera = createCameraController(video);
 const guidePlayer = createGuidePlayer($('guideAnim'));
 const ui = [0, 1].map((i) => ({
-  pp: $(`pp${i}`), meter: $(`meter${i}`), ready: $(`ready${i}`), toast: $(`toast${i}`),
+  pp: $(`pp${i}`), meter: $(`meter${i}`), ready: $(`ready${i}`), toast: $(`toast${i}`), debug: $(`debug${i}`),
   toastTimer: 0, sticky: '', lastTip: 0, readyBeeped: false,
 }));
 
@@ -388,6 +411,7 @@ dlgSettings.addEventListener('close', () => {
   settings.model = f.model.value;
   settings.sound = f.sound.checked;
   settings.debug = f.debug.checked;
+  if (!settings.debug) ui.forEach((u) => u.debug.classList.add('hidden'));
   if (!$('cameraField').classList.contains('hidden')) settings.camera = f.camera.value;
   storage.write('settings', settings);
 });
@@ -508,6 +532,8 @@ function startNewSession() {
     u.meter.classList.toggle('hidden', isHoldEx(e));
     u.sticky = '';
     u.toast.textContent = '';
+    u.debug.innerHTML = '';
+    u.debug.classList.add('hidden');
     u.ready.classList.remove('hidden', 'done');
     u.pp.classList.remove('lead');
     u.readyBeeped = false;
@@ -896,16 +922,7 @@ function draw(poses, results) {
 
   results.forEach((r, i) => {
     const col = session.players.length === 1 ? SOLO_COLOR : COLORS[i];
-    const trackLabel = TRACK_STATE_LABELS[r.trackState] || '鎖定';
-    if (!r.lm) {
-      if (settings.debug) {
-        const lb = session.players[i].tracker.lockBox;
-        const bx = lb ? g.ox + lb.cx * g.w : (session.players.length === 1 ? g.rect.width * 0.5 : g.rect.width * (i ? 0.25 : 0.75));
-        const by = lb ? g.oy + lb.cy * g.h : g.rect.height * 0.45;
-        drawLabel(`追蹤：${trackLabel}｜狀態 ${session.players[i].counter.state}`, bx + 80, by, 'rgba(11,15,23,0.85)', '#fbbf24', 13, g.rect.width);
-      }
-      return;
-    }
+    if (!r.lm) return;
     const good = r.m?.ok;
     const [x, y, w, h] = boxRect(personBox(r.lm));
     ctx.save();
@@ -938,32 +955,37 @@ function draw(poses, results) {
     ctx.restore();
     const lblText = g.rect.width < 420 ? playerName(i) : `已鎖定・${playerName(i)}`;
     drawLabel(lblText, x + w, y, good ? col : '#fbbf24', '#09110a', g.rect.width < 420 ? 12 : 14, g.rect.width);
+  });
 
-    if (settings.debug) {
-      const weakNames = (r.rawWeak || []).filter((j) => JOINT_NAMES[j]).map((j) => JOINT_NAMES[j]);
-      const missStr = (r.m?.missing?.length ? r.m.missing.join('、') : weakNames.slice(0, 4).join('、')) || '無';
-      const visPct = (a, b) => Math.round(Math.max(r.lm[a]?.visibility ?? 0, r.lm[b]?.visibility ?? 0) * 100);
-      const visLine = `可見 膊${visPct(11, 12)} 髖${visPct(23, 24)} 膝${visPct(25, 26)} 踝${visPct(27, 28)}`;
-      const lines = [
-        `追蹤 ${trackLabel}｜狀態 ${session.players[i].counter.state}`,
-        `缺失 ${missStr}`,
-        visLine,
-        ...(r.m?.dbg ? Object.entries(r.m.dbg).map(([k, v]) => `${k} ${Number(v).toFixed(0)}`) : []),
-        `推論 ${camera.detectMs.toFixed(0)}ms`,
-      ];
-      ctx.save();
-      ctx.scale(-1, 1);
-      ctx.font = '700 13px system-ui';
-      ctx.fillStyle = '#fff';
-      ctx.strokeStyle = '#000';
-      ctx.lineWidth = 3;
-      lines.forEach((l, k) => {
-        const lx = -(x + w), ly = Math.min(g.rect.height - 10, y + h + 18 + k * 17);
-        ctx.strokeText(l, lx, ly);
-        ctx.fillText(l, lx, ly);
-      });
-      ctx.restore();
+  renderDebugPanels(results);
+}
+
+function renderDebugPanels(results) {
+  ui.forEach((u, i) => {
+    const show = settings.debug && session && i < session.players.length && results[i];
+    u.debug.classList.toggle('hidden', !show);
+    if (!show) return;
+    const r = results[i];
+    const trackLabel = TRACK_STATE_LABELS[r.trackState] || '鎖定';
+    const stateLabel = fmtCounterState(session.players[i].counter.state);
+    const weakNames = (r.rawWeak || []).filter((j) => JOINT_NAMES[j]).map((j) => JOINT_NAMES[j]);
+    const missList = r.m?.missing?.length ? r.m.missing : weakNames.slice(0, 4);
+    const missStr = missList.length ? missList.join('、') : '無';
+    const rows = [
+      { cls: 'dbg-head', text: `追蹤：${trackLabel}｜狀態：${stateLabel}` },
+      { cls: missList.length ? 'dbg-warn' : '', text: `缺失：${missStr}` },
+    ];
+    if (r.lm) {
+      const pct = (idx) => Math.round((r.lm[idx]?.visibility ?? 0) * 100);
+      rows.push({ cls: '', text: `左可見：膊${pct(11)} 髖${pct(23)} 膝${pct(25)} 踝${pct(27)}` });
+      rows.push({ cls: '', text: `右可見：膊${pct(12)} 髖${pct(24)} 膝${pct(26)} 踝${pct(28)}` });
     }
+    if (r.m?.dbg) {
+      const metrics = Object.entries(r.m.dbg).map(([k, v]) => `${k} ${Number(v).toFixed(0)}`).join(' · ');
+      if (metrics) rows.push({ cls: '', text: metrics });
+    }
+    rows.push({ cls: '', text: `推論：${camera.detectMs.toFixed(0)}ms` });
+    u.debug.innerHTML = rows.map((row) => `<div class="dbg-row ${row.cls}">${esc(row.text)}</div>`).join('');
   });
 }
 
