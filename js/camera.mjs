@@ -1,4 +1,4 @@
-import { MODELS, VISION_CDN, VISION_LOCAL, WASM_CDN, WASM_LOCAL } from './config.mjs';
+import { CONFIG, MODELS, VISION_CDN, VISION_LOCAL, WASM_CDN, WASM_LOCAL } from './config.mjs';
 
 let analyticsBlocked = false;
 
@@ -171,13 +171,14 @@ export function createCameraController(videoEl) {
       };
       for (const delegate of delegates) {
         try {
+          const conf = CONFIG.poseConfidence ?? 0.40;
           landmarker = await vision.mod.PoseLandmarker.createFromOptions(fileset, {
             baseOptions: { modelAssetPath: plan.modelUrl, delegate },
             runningMode: 'VIDEO',
             numPoses,
-            minPoseDetectionConfidence: 0.5,
-            minPosePresenceConfidence: 0.5,
-            minTrackingConfidence: 0.5,
+            minPoseDetectionConfidence: conf,
+            minPosePresenceConfidence: conf,
+            minTrackingConfidence: conf,
           });
           landmarkerModel = modelKey;
           console.info('PoseLandmarker ready:', plan.modelUrl, delegate, vision.source);

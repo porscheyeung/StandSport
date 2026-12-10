@@ -138,7 +138,7 @@ export function footAir(f, base, sideIdx) {
   if (!ref || !leg) return null;
   const lifts = [];
   for (const k of ['ankle', 'heel', 'foot']) {
-    if (ref[k] && seen(f, s[k], 0.45)) {
+    if (ref[k] && seen(f, s[k], 0.32)) {
       lifts.push((ref[k].y - f.p[s[k]].y) / leg);
     }
   }
@@ -150,7 +150,7 @@ export function footAnkleLift(f, base, sideIdx) {
   const s = SIDE_LIST[sideIdx];
   const ref = base.feet?.[sideIdx]?.ankle;
   const leg = base.leg;
-  if (!ref || !leg || !seen(f, s.ankle, 0.45)) return 0;
+  if (!ref || !leg || !seen(f, s.ankle, 0.42)) return 0;
   return Math.max(0, (ref.y - f.p[s.ankle].y) / leg);
 }
 
@@ -161,7 +161,7 @@ export function footDrift(f, base, sideIdx) {
   if (!ref || !leg) return { dx: 0, dy: 0, ok: false };
   let maxDx = 0, maxDy = 0, count = 0;
   for (const k of ['ankle', 'heel', 'foot']) {
-    if (ref[k] && seen(f, s[k], 0.45)) {
+    if (ref[k] && seen(f, s[k], 0.35)) {
       maxDx = Math.max(maxDx, Math.abs(f.p[s[k]].x - ref[k].x) / leg);
       maxDy = Math.max(maxDy, Math.abs(f.p[s[k]].y - ref[k].y) / leg);
       count++;
