@@ -129,16 +129,16 @@ export function sampleStanding(f, base, { allowUpdate = true, slow = false } = {
   });
 }
 
-// Single-foot air lift: min of available calibrated foot points (ankle, heel, foot).
-// Requires reliable measurement of points that exist in baseline; falls back gracefully when heel/foot share ankle or are absent.
-export function footAir(f, base, sideIdx) {
+// Single-foot air lift: min of available directly-observed calibrated foot points (ankle, heel, foot).
+// Ignores imputed landmarks so occluded feet are never mistaken for grounded or airborne.
+export function footAir(f, base, sideIdx, minVis = 0.32) {
   const s = SIDE_LIST[sideIdx];
   const ref = base.feet?.[sideIdx];
   const leg = base.leg;
   if (!ref || !leg) return null;
   const lifts = [];
   for (const k of ['ankle', 'heel', 'foot']) {
-    if (ref[k] && seen(f, s[k], 0.32)) {
+    if (ref[k] && !f.p[s[k]]?.imputed && seen(f, s[k], minVis)) {
       lifts.push((ref[k].y - f.p[s[k]].y) / leg);
     }
   }
@@ -156,14 +156,14 @@ export function footAnkleLift(f, base, sideIdx, minVis = 0.32) {
   return Math.max(0, (ref.y - f.p[s.ankle].y) / leg);
 }
 
-export function footDrift(f, base, sideIdx) {
+export function footDrift(f, base, sideIdx, minVis = 0.32) {
   const s = SIDE_LIST[sideIdx];
   const ref = base.feet?.[sideIdx];
   const leg = base.leg;
   if (!ref || !leg) return { dx: 0, dy: 0, ok: false };
   let maxDx = 0, maxDy = 0, count = 0;
   for (const k of ['ankle', 'heel', 'foot']) {
-    if (ref[k] && seen(f, s[k], 0.35)) {
+    if (ref[k] && !f.p[s[k]]?.imputed && seen(f, s[k], minVis)) {
       maxDx = Math.max(maxDx, Math.abs(f.p[s[k]].x - ref[k].x) / leg);
       maxDy = Math.max(maxDy, Math.abs(f.p[s[k]].y - ref[k].y) / leg);
       count++;

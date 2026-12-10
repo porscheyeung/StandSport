@@ -96,12 +96,12 @@ export function createPlayer({ exercise, level = 'standard', zone = [0, 1], cfg 
       resetFilters();
     }
 
-    // A5: Delay missing-landmark hint during active play (> hintDelaySeconds, ~0.5s)
+    // A5: Delay missing/occluded landmark hint during active play (> hintDelaySeconds, ~0.5s)
     let delayedHint = null;
-    if (playing && m && !m.ok) {
+    if (playing && m && (!m.ok || m.occluded)) {
       if (missingHintSince === null) missingHintSince = t;
       if (t - missingHintSince >= (cfg.hintDelaySeconds ?? 0.50)) {
-        delayedHint = m.hint;
+        delayedHint = m.occludedHint || m.hint;
       }
     } else {
       missingHintSince = null;

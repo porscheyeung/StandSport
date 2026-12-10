@@ -63,6 +63,7 @@ const elbowAngle3 = (f, s) => (f.w ? angle(f.w[s.shoulder], f.w[s.elbow], f.w[s.
 const leanAngle = (c) => 90 - incline(c.hip, c.sh);
 const upright = (c, maxLean = 25) => c.sh.y < c.hip.y && c.hip.y < c.ankle.y && leanAngle(c) <= maxLean;
 const legVisOk = (f, s, min = 0.40) => seen(f, s.hip, min) && seen(f, s.knee, min) && seen(f, s.ankle, min);
+const observed = (f, idx, min = CONFIG.minVisPlay ?? 0.32) => seen(f, idx, min) && !f.p[idx]?.imputed;
 
 function frontFactor(f, c) {
   const torso = Math.hypot(c.sh.x - c.hip.x, c.sh.y - c.hip.y) || 1e-6;
@@ -148,7 +149,7 @@ export const EXERCISES = {
       }
 
       const anyFootMissing = base.leg != null && (lifts[0] === null || lifts[1] === null);
-      if (straight) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+      if (straight && !anyFootMissing) sampleStanding(f, base, { slow: base.samples.length >= 25 });
       const drop = base.leg ? (c.hip.y - base.hipY) / base.leg : 0;
       const sSide = Math.max(0, 170 - k2) / (170 - th.knee);
       const sFront = k3 == null ? sSide : Math.max(0, 165 - k3) / (165 - (th.knee + g.knee3Offset));
@@ -157,34 +158,25 @@ export const EXERCISES = {
       let p = Math.min(sDrop, sKnee / g.kneeLeniency);
       let rest = kStraight >= g.restKnee && drop <= Math.min(g.restDrop, Math.max(0.06, 0.70 * th.hipDrop)) && upright(c, 32);
 
-      let footOccCancel = null;
-      let footOccTip = null;
+      // Single/both foot occlusion: freeze rep progress in counter up to lostSeconds (0.70s) without cancelling or completing.
       if (anyFootMissing) {
-        base.footMissingFrames = (base.footMissingFrames ?? 0) + 1;
-        // Never assume an occluded foot is grounded: block peak confirmation and rep completion while a foot is unseen.
         if (p >= 0.85) p = 0.82;
-        if (base.footMissingFrames >= 2 || drop >= th.hipDrop * 0.4) {
-          rest = false;
-        }
-        if (base.footMissingFrames >= 4 && drop >= th.hipDrop * 0.55) {
-          footOccCancel = '睇唔清雙腳，請確保雙腳入鏡並貼地';
-          footOccTip = footOccCancel;
-        }
-      } else {
-        base.footMissingFrames = 0;
+        rest = false;
       }
 
       const ln = leanAngle(c);
-      const fault = !rest && ln > g.leanMax ? '唔好彎腰，要屈膝蹲低、挺直上身' : null;
+      const fault = !anyFootMissing && !rest && ln > g.leanMax ? '唔好彎腰，要屈膝蹲低、挺直上身' : null;
       const sizeMsg = standingSize(f);
       return {
         ok: true, valid: true,
         ch: [{ p, rest }],
+        occluded: anyFootMissing,
+        occludedHint: anyFootMissing ? '睇唔清雙腳，請確保雙腳入鏡並貼地' : null,
         ready: straight && !sizeMsg && !anyFootMissing,
         hint: sizeMsg || (anyFootMissing ? '睇唔清雙腳，請確保雙腳入鏡' : (straight ? null : '請企直')),
-        tip: footOccTip,
+        tip: null,
         fault,
-        cancelRep: footOccCancel,
+        cancelRep: null,
         effort: Math.max(sDrop, sKnee),
         dbg: { 膝角2D: k2, 膝角3D: k3 ?? 0, '髖降%': drop * 100, 前傾: ln, 轉身: yaw },
       };
@@ -224,11 +216,17 @@ export const EXERCISES = {
         armR = (1 - w3) * armR2 + w3 * armRC;
         leg = (1 - w3) * leg2 + w3 * legC;
       }
+      const minV = CONFIG.minVisPlay ?? 0.32;
+      const armMin = Math.min(0.28, minV);
+      const lAnkObs = observed(lf, LM.lAnkle, minV), rAnkObs = observed(lf, LM.rAnkle, minV);
+      const lWrObs = observed(f, LM.lWrist, armMin), rWrObs = observed(f, LM.rWrist, armMin);
+      const anyOccluded = !lAnkObs || !rAnkObs || !lWrObs || !rWrObs;
+
       const armAvg = (armL + armR) / 2;
-      const armMin = Math.min(armL, armR);
+      const armMinAng = Math.min(armL, armR);
       const rest = armL <= g.restArm && armR <= g.restArm && leg <= g.restLeg;
       const stand = rest && upright(c, 25) && kneeAngle2(f) >= 156;
-      if (stand) {
+      if (stand && !anyOccluded) {
         sampleStanding(f, base, { slow: base.samples.length >= 25 });
         const cHipX = C ? (C[LM.lHip].x + C[LM.rHip].x) / 2 : null;
         if (f.w && !base.leg3) {
@@ -243,7 +241,7 @@ export const EXERCISES = {
         };
       }
 
-      if (!rest && base.jackRest && base.leg) {
+      if (!rest && base.jackRest && base.leg && lAnkObs && rAnkObs) {
         const liftL = (base.jackRest.yL - lf.p[LM.lAnkle].y) / base.leg;
         const liftR = (base.jackRest.yR - lf.p[LM.rAnkle].y) / base.leg;
         const hipUp = (base.jackRest.hipY - c.hip.y) / base.leg;
@@ -253,7 +251,7 @@ export const EXERCISES = {
       }
 
       const saAvg = (armAvg - g.armZero) / (th.arm - g.armZero);
-      const saMin = (armMin - g.armZero) / (th.armMin - g.armZero);
+      const saMin = (armMinAng - g.armZero) / (th.armMin - g.armZero);
       const sa = Math.min(saAvg, saMin);
       const sl = (leg - g.legZero) / (th.leg - g.legZero);
       const wm = th.wristMargin ?? 0.12;
@@ -295,10 +293,12 @@ export const EXERCISES = {
       return {
         ok: true, valid: true,
         ch: [{ p, rest }],
-        ready: stand && !sizeMsg && !tooTurned,
+        occluded: anyOccluded,
+        occludedHint: anyOccluded ? '睇唔清雙手或雙腳，請確保全身入鏡' : null,
+        ready: stand && !sizeMsg && !tooTurned && !anyOccluded,
         hint: sizeMsg || (tooTurned ? '請面向鏡頭' : (stand ? null : '請企直，雙手垂低、雙腳合埋')),
         turnHint: tooTurned ? '請面向鏡頭' : null,
-        fault, tip,
+        fault: anyOccluded ? null : fault, tip,
         effort: Math.max(0, Math.max(sa, sl)),
         dbg: { 左臂角: armL, 右臂角: armR, 兩腿角: leg, 轉身: yaw },
       };
@@ -330,8 +330,11 @@ export const EXERCISES = {
       const maxExt = Math.max(ext[0], ext[1], 0.02);
       const legEst = Math.max(base.leg ?? 0, Math.abs(c.ankle.y - c.hip.y), 0.15);
       const levelFeet = Math.abs(P[LM.lAnkle].y - P[LM.rAnkle].y) / legEst < 0.08 && Math.abs(ext[0] - ext[1]) / maxExt < 0.25;
+      const minV = CONFIG.minVisPlay ?? 0.32;
+      const anyFootOccluded = !observed(lf, LM.lAnkle, minV) || !observed(lf, LM.rAnkle, minV)
+        || !observed(f, LM.lKnee, minV) || !observed(f, LM.rKnee, minV);
       const straight = k2 >= 160 && upright(c, 22) && levelFeet;
-      if (straight) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+      if (straight && !anyFootOccluded) sampleStanding(f, base, { slow: base.samples.length >= 25 });
 
       const lifts = [0, 1].map((i) => {
         const ref = Math.max(base.thigh?.[i] ?? 0, 0.6 * maxExt, 0.02);
@@ -361,12 +364,14 @@ export const EXERCISES = {
       return {
         ok: true, valid: true,
         ch,
-        ready: straight && !sizeMsg,
+        occluded: anyFootOccluded,
+        occludedHint: anyFootOccluded ? '睇唔清雙腳，請確保雙腳入鏡' : null,
+        ready: straight && !sizeMsg && !anyFootOccluded,
         hint: sizeMsg || (tooTurned ? '請面向鏡頭' : (straight ? null : '請企直')),
         turnHint: tooTurned ? '請面向鏡頭' : null,
         tip: tooTurned ? '請面向鏡頭，兩邊提腿會更準確' : null,
-        fault,
-        cancelRep: bothUp ? fault : null,
+        fault: anyFootOccluded ? null : fault,
+        cancelRep: !anyFootOccluded && bothUp ? fault : null,
         dbg: { '左膝%': lifts[0] * 100, '右膝%': lifts[1] * 100, '左離地%': airs[0] * 100, '右離地%': airs[1] * 100, 前傾: ln, 轉身: yaw },
       };
     },
@@ -392,12 +397,16 @@ export const EXERCISES = {
       const tooTurned = yaw > (CONFIG.maxYawFrontal ?? 60);
       const { t2, t3 } = getTorsoRef(f, base, c);
       const k2 = kneeAngle2(f);
+      const minV = CONFIG.minVisPlay ?? 0.32;
+      const elMin = Math.min(0.30, minV);
+      const lAnkObs = observed(lf, LM.lAnkle, minV), rAnkObs = observed(lf, LM.rAnkle, minV);
       const elbowsApart2 = Math.abs(P[LM.lElbow].x - P[LM.rElbow].x) >= 0.55 * t2;
       const elbowsApart3 = f.w && t3 ? dist3(f.w[LM.lElbow], f.w[LM.rElbow]) >= 0.55 * t3 : false;
       const elbowsApart = elbowsApart2 || elbowsApart3;
       const elbowsUp = P[LM.lElbow].y < c.hip.y && P[LM.rElbow].y < c.hip.y;
+      const allKeyObs = lAnkObs && rAnkObs && observed(f, LM.lElbow, elMin) && observed(f, LM.rElbow, elMin);
       const straight = k2 >= 158 && upright(c, 22) && elbowsApart && elbowsUp;
-      if (straight) {
+      if (straight && allKeyObs) {
         sampleStanding(f, base, { slow: base.samples.length >= 25 });
         if (C) {
           base.elbowC ??= [null, null];
@@ -477,18 +486,22 @@ export const EXERCISES = {
         }
 
         const rest = lifts[i] <= g.restLift && airs[i] <= g.maxSupportAir && elbowBack;
-        return { p, rest };
+        const chOcc = !lAnkObs || !rAnkObs || !observed(f, kSide.knee, minV) || !observed(f, oppSide.elbow, elMin);
+        return { p, rest, occluded: chOcc };
       });
 
+      const anyOcc = ch.some((x) => x.occluded);
       const sizeMsg = standingSize(f);
       return {
         ok: true, valid: true,
         ch,
-        ready: straight && !sizeMsg && !tooTurned,
+        occluded: ch.every((x) => x.occluded),
+        occludedHint: anyOcc ? '睇唔清雙腳或手踭，請確保全身入鏡' : null,
+        ready: straight && !sizeMsg && !tooTurned && allKeyObs,
         hint: sizeMsg || (tooTurned ? '請面向鏡頭' : (straight ? null : '請企直，雙手輕放頭側')),
         turnHint: tooTurned ? '請面向鏡頭' : null,
         tip: tooTurned ? '請面向鏡頭，方便辨認左右交替' : null,
-        fault,
+        fault: anyOcc ? null : fault,
         dbg: { '左膝%': lifts[0] * 100, '右膝%': lifts[1] * 100, 轉身: yaw },
       };
     },
@@ -509,28 +522,30 @@ export const EXERCISES = {
       if (miss) return no(miss.hint, { missing: miss.missing });
       const c = centers(f);
       const yaw = estimateYawDeg(f, base);
+      const minV = CONFIG.minVisPlay ?? 0.32;
+      const lAnkObs = observed(lf, LM.lAnkle, minV), rAnkObs = observed(lf, LM.rAnkle, minV);
+      const anyFootOccluded = !lAnkObs || !rAnkObs;
       const k2 = kneeAngle2(f);
       const straight = k2 >= 158 && upright(c, 22);
-      if (straight && !base.frozen) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+      if (straight && !base.frozen && !anyFootOccluded) sampleStanding(f, base, { slow: base.samples.length >= 25 });
 
       const lVis = legVisOk(f, SIDES.l, 0.42);
       const rVis = legVisOk(f, SIDES.r, 0.42);
       let kL = effectiveSideKnee(f, c, SIDES.l, g.knee3Offset);
       let kR = effectiveSideKnee(f, c, SIDES.r, g.knee3Offset);
-      // C3: When turned sideways and far leg is occluded, let the visible near leg govern instead of noisy far leg
+      // C3: When turned sideways and far knee is degraded, let visible near leg govern knee angle
       if (lVis && !rVis) kR = kL;
       else if (rVis && !lVis) kL = kR;
 
       const drop = base.leg ? (c.hip.y - base.hipY) / base.leg : 0;
       const ln = leanAngle(c);
-      const dL = footDrift(lf, base, 0), dR = footDrift(lf, base, 1);
-      const lAnkOk = seen(lf, LM.lAnkle, 0.42), rAnkOk = seen(lf, LM.rAnkle, 0.42);
-      const footDy = Math.max(lAnkOk ? dL.dy : 0, rAnkOk ? dR.dy : 0);
+      const dL = footDrift(lf, base, 0, minV), dR = footDrift(lf, base, 1, minV);
+      const footDy = Math.max(lAnkObs && dL.ok ? dL.dy : 0, rAnkObs && dR.ok ? dR.dy : 0);
       const footMovedY = footDy > g.maxFootY;
       let footMovedX = false;
       if (base.holdFeetX && base.leg) {
-        const dxL = lAnkOk ? Math.abs(lf.p[LM.lAnkle].x - base.holdFeetX[0]) / base.leg : 0;
-        const dxR = rAnkOk ? Math.abs(lf.p[LM.rAnkle].x - base.holdFeetX[1]) / base.leg : 0;
+        const dxL = lAnkObs ? Math.abs(lf.p[LM.lAnkle].x - base.holdFeetX[0]) / base.leg : 0;
+        const dxR = rAnkObs ? Math.abs(lf.p[LM.rAnkle].x - base.holdFeetX[1]) / base.leg : 0;
         footMovedX = Math.max(dxL, dxR) > g.maxFootX;
       }
 
@@ -542,8 +557,26 @@ export const EXERCISES = {
       else if (kL < th.kneeMin || kR < th.kneeMin) hint = '蹲得太低喇，輕微升返少少撐住';
       else if (lVis && rVis && Math.abs(kL - kR) > g.maxKneeDiff) hint = '兩邊腳平均受力';
 
-      const holding = !hint && base.leg != null;
-      if (holding && base.frozen && !base.holdFeetX) {
+      // Never credit hold seconds while either foot is occluded (prevents hiding a lifted foot to score).
+      if (!hint && anyFootOccluded) {
+        const occMsg = '睇唔清雙腳，請確保雙腳入鏡並貼地';
+        const sizeMsg = standingSize(f);
+        return {
+          ok: true, valid: true,
+          ch: [],
+          holding: false,
+          occluded: true,
+          occludedHint: occMsg,
+          knownBad: false,
+          ready: false,
+          hint: base.frozen ? occMsg : (sizeMsg || occMsg),
+          tip: base.frozen ? occMsg : null,
+          dbg: { 左膝: kL, 右膝: kR, '髖降%': drop * 100, 前傾: ln, '腳移Y%': footDy * 100, 轉身: yaw },
+        };
+      }
+
+      const holding = !hint && base.leg != null && !anyFootOccluded;
+      if (holding && base.frozen && !base.holdFeetX && lAnkObs && rAnkObs) {
         base.holdFeetX = [lf.p[LM.lAnkle].x, lf.p[LM.rAnkle].x];
       }
       const sizeMsg = standingSize(f);
@@ -551,8 +584,9 @@ export const EXERCISES = {
         ok: true, valid: true,
         ch: [],
         holding,
+        occluded: false,
         knownBad: !holding,
-        ready: straight && !sizeMsg && base.leg != null,
+        ready: straight && !sizeMsg && base.leg != null && !anyFootOccluded,
         hint: base.frozen ? (hint || '保持呢個高度，撐住') : (sizeMsg || (straight ? null : '請企直校準')),
         tip: base.frozen ? hint : null,
         dbg: { 左膝: kL, 右膝: kR, '髖降%': drop * 100, 前傾: ln, '腳移Y%': footDy * 100, 轉身: yaw },
@@ -578,19 +612,41 @@ export const EXERCISES = {
       const w3 = yawBlend3(f, yaw);
       const C = coronalPoints(f);
       const tooTurned = yaw > (CONFIG.maxYawFrontal ?? 60);
+      const minV = CONFIG.minVisPlay ?? 0.32;
+      const lAnkObs = observed(lf, LM.lAnkle, minV), rAnkObs = observed(lf, LM.rAnkle, minV);
+      const anyFootOccluded = !lAnkObs || !rAnkObs;
       const kL = sideKnee2(f, SIDES.l), kR = sideKnee2(f, SIDES.r);
       const straight = kL >= 158 && kR >= 158 && upright(c, 22);
-      if (straight && !base.frozen) {
+      if (straight && !base.frozen && !anyFootOccluded) {
         sampleStanding(f, base, { slow: base.samples.length >= 25 });
         const l3 = getLeg3Ref(f, base);
         if (l3) base.leg3 = l3;
+      }
+
+      const ln = leanAngle(c);
+      if (anyFootOccluded) {
+        const badVis = yaw > 68 ? '請面向鏡頭，等鏡頭睇清兩隻腳' : (ln > th.leanMax ? '上身保持企直，望前面平衡' : null);
+        const occMsg = '睇唔清雙腳，請確保雙腳入鏡';
+        const sizeMsg = standingSize(f);
+        return {
+          ok: true, valid: true,
+          ch: [],
+          holding: false,
+          occluded: !badVis,
+          occludedHint: !badVis ? occMsg : null,
+          knownBad: !!badVis,
+          ready: false,
+          hint: base.frozen ? (badVis || occMsg) : (sizeMsg || occMsg),
+          turnHint: tooTurned ? '請面向鏡頭' : null,
+          tip: base.frozen ? (badVis || occMsg) : null,
+          dbg: { '左離地%': 0, '右離地%': 0, 前傾: ln, 支撐側: base.balanceSupport ?? -1, 轉身: yaw },
+        };
       }
 
       const airL = estimateFootAir(lf, base, 0);
       const airR = estimateFootAir(lf, base, 1);
       const lUp = airL >= th.air;
       const rUp = airR >= th.air;
-      const ln = leanAngle(c);
       const leg = base.leg || 0.4;
       const leg3 = getLeg3Ref(f, base);
 
@@ -699,8 +755,12 @@ export const EXERCISES = {
       const wristsOwnSide = C && w3 > 0.2
         ? (C[LM.lWrist].x - cMidX) > 0 && (C[LM.rWrist].x - cMidX) < 0
         : ((P[LM.lWrist].x - midX) * lSign > 0 && (P[LM.rWrist].x - midX) * (-lSign) > 0);
+      const minV = CONFIG.minVisPlay ?? 0.32;
+      const armMin = Math.min(0.28, minV);
+      const lAnkObs = observed(lf, LM.lAnkle, minV), rAnkObs = observed(lf, LM.rAnkle, minV);
+      const allKeyObs = lAnkObs && rAnkObs && observed(f, LM.lWrist, armMin) && observed(f, LM.rWrist, armMin);
       const straight = ln <= g.restLean && minKnee >= g.restKnee && wideStance && wristsAboveHip && wristsOwnSide;
-      if (straight) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+      if (straight && allKeyObs) sampleStanding(f, base, { slow: base.samples.length >= 25 });
 
       const feetOk = estimateFootAir(lf, base, 0) <= g.maxFootAir && estimateFootAir(lf, base, 1) <= g.maxFootAir;
       let fault = null;
@@ -748,18 +808,22 @@ export const EXERCISES = {
         }
 
         const rest = ln <= g.restLean && minKnee >= g.restKnee && wristsAboveHip && wristsOwnSide;
-        return { p, rest };
+        const chOcc = !lAnkObs || !rAnkObs || !observed(f, armSide.wrist, armMin);
+        return { p, rest, occluded: chOcc };
       });
 
+      const anyOcc = ch.some((x) => x.occluded);
       const sizeMsg = standingSize(f);
       return {
         ok: true, valid: true,
         ch,
-        ready: straight && !sizeMsg && !tooTurned,
+        occluded: ch.every((x) => x.occluded),
+        occludedHint: anyOcc ? '睇唔清雙腳或手腕，請確保全身入鏡' : null,
+        ready: straight && !sizeMsg && !tooTurned && allKeyObs,
         hint: sizeMsg || (tooTurned ? '請面向鏡頭' : (!wideStance ? '雙腳再張開少少（闊過膊頭）' : (straight ? null : '企直打開雙手'))),
         turnHint: tooTurned ? '請面向鏡頭' : null,
         tip: tooTurned ? '請面向鏡頭，雙腳闊站更準確' : null,
-        fault,
+        fault: anyOcc ? null : fault,
         dbg: { 前傾: ln, 最低膝角: minKnee, 站距比: stanceW / shW, 轉身: yaw },
       };
     },
@@ -800,8 +864,13 @@ export const EXERCISES = {
       const wideStance3 = stanceW3 && shW3 ? stanceW3 >= shW3 * 1.25 : false;
       const wideStance = f.w && w3 > 0.2 ? wideStance3 : (wideStance2 || wideStance3);
 
+      const minV = CONFIG.minVisPlay ?? 0.32;
+      const lAnkObs = observed(lf, LM.lAnkle, minV), rAnkObs = observed(lf, LM.rAnkle, minV);
+      const lKneeObs = observed(f, LM.lKnee, minV), rKneeObs = observed(f, LM.rKnee, minV);
+      const anyLegOccluded = !lAnkObs || !rAnkObs || !lKneeObs || !rKneeObs;
+
       const straight = kLStraight >= 154 && kRStraight >= 154 && upright(c, 22) && wideStance;
-      if (straight) {
+      if (straight && !anyLegOccluded) {
         sampleStanding(f, base, { slow: base.samples.length >= 25 });
         if (stanceW3 && stanceW3 > 0.15) {
           const a = base.samples.length >= 25 ? 0.06 : 0.22;
@@ -814,24 +883,24 @@ export const EXERCISES = {
       const refStance = Math.max(base.stanceW || stanceW, 0.12);
       const refHipX = base.hipX ?? ((P[LM.lAnkle].x + P[LM.rAnkle].x) / 2);
       const drop = base.leg ? (c.hip.y - base.hipY) / base.leg : 0;
-      const dL = footDrift(lf, base, 0), dR = footDrift(lf, base, 1);
-      const lAnkOk = seen(lf, LM.lAnkle, 0.42), rAnkOk = seen(lf, LM.rAnkle, 0.42);
+      const dL = footDrift(lf, base, 0, minV), dR = footDrift(lf, base, 1, minV);
       let feetSlid = false;
-      if (f.w && base.stanceW3 && stanceW3 && base.feet?.[0]?.ankle && base.feet?.[1]?.ankle && base.leg) {
+      if (!anyLegOccluded && f.w && base.stanceW3 && stanceW3 && base.feet?.[0]?.ankle && base.feet?.[1]?.ankle && base.leg) {
         const baseMidX = (base.feet[0].ankle.x + base.feet[1].ankle.x) / 2;
         const curMidX = (lf.p[LM.lAnkle].x + lf.p[LM.rAnkle].x) / 2;
         const midShift = Math.abs(curMidX - baseMidX) / base.leg;
         const stanceDiff = Math.abs(stanceW3 - base.stanceW3) / (base.leg3 || 0.8);
         feetSlid = midShift > g.maxFootSlide || stanceDiff > g.maxFootSlide;
       } else {
-        feetSlid = (lAnkOk && dL.ok && dL.dx > g.maxFootSlide) || (rAnkOk && dR.ok && dR.dx > g.maxFootSlide);
+        feetSlid = (lAnkObs && dL.ok && dL.dx > g.maxFootSlide) || (rAnkObs && dR.ok && dR.dx > g.maxFootSlide);
       }
-      const feetLifted = estimateFootAir(lf, base, 0) > g.maxFootAir || estimateFootAir(lf, base, 1) > g.maxFootAir;
+      const feetLifted = (lAnkObs && estimateFootAir(lf, base, 0) > g.maxFootAir)
+        || (rAnkObs && estimateFootAir(lf, base, 1) > g.maxFootAir);
 
       const dblKneeLim = Math.min(th.activeKnee + 8, th.straightKnee - 2);
       let fault = null;
       if (feetSlid || feetLifted) fault = '雙腳踩穩原位，唔好滑腳或移腳';
-      else if (kL < dblKneeLim && kR < dblKneeLim) fault = '另一隻腳要保持伸直，唔好雙膝一齊屈';
+      else if (lKneeObs && rKneeObs && kL < dblKneeLim && kR < dblKneeLim) fault = '另一隻腳要保持伸直，唔好雙膝一齊屈';
 
       // Coronal 3D hip shift relative to ankle midpoint along hipLat (100% yaw-invariant)
       const cHipShift = C && stanceW3 && stanceW3 > 0.15
@@ -867,7 +936,9 @@ export const EXERCISES = {
       return {
         ok: true, valid: true,
         ch,
-        ready: straight && !sizeMsg && !tooTurned,
+        occluded: anyLegOccluded,
+        occludedHint: anyLegOccluded ? '睇唔清雙腳，請確保雙腳入鏡並踩穩' : null,
+        ready: straight && !sizeMsg && !tooTurned && !anyLegOccluded,
         hint: sizeMsg || (tooTurned ? '請面向鏡頭' : (!wideStance ? '雙腳再張開闊站（約 1.5 倍膊闊）' : (straight ? null : '企直返到中間'))),
         turnHint: tooTurned ? '請面向鏡頭' : null,
         tip: tooTurned ? '請面向鏡頭，方便辨認左右橫移' : null,
@@ -914,8 +985,12 @@ export const EXERCISES = {
       const guardR = C && t3 && w3 > 0.25
         ? eR <= g.restElbow && (C[LM.rWrist].x - cMidX) <= 0.05 * t3
         : eR <= g.restElbow && (P[LM.rWrist].x - midX) * (-shSignL) >= -0.05 * t2;
+      const minV = CONFIG.minVisPlay ?? 0.32;
+      const elMin = Math.min(0.30, minV), armMin = Math.min(0.28, minV);
+      const armsObs = observed(f, LM.lWrist, armMin) && observed(f, LM.rWrist, armMin)
+        && observed(f, LM.lElbow, elMin) && observed(f, LM.rElbow, elMin);
       const bothGuard = guardL && guardR && upright(c, g.leanMax) && kneeAngle2(f) >= 154;
-      if (bothGuard) {
+      if (bothGuard && armsObs) {
         sampleStanding(f, base, { slow: base.samples.length >= 25 });
         if (C) {
           base.guardWristC ??= [null, null];
@@ -984,12 +1059,14 @@ export const EXERCISES = {
       return {
         ok: true, valid: true,
         ch,
-        ready: bothGuard && !sizeMsg && !tooTurned,
+        occluded: !armsObs,
+        occludedHint: !armsObs ? '睇唔清雙手，請確保雙手入鏡' : null,
+        ready: bothGuard && !sizeMsg && !tooTurned && armsObs,
         hint: sizeMsg || (tooTurned ? '請面向鏡頭' : (bothGuard ? null : '請企直，雙拳放胸前護手')),
         turnHint: tooTurned ? '請面向鏡頭' : null,
         tip: tooTurned ? '請面向鏡頭，方便辨認左右出拳' : null,
-        fault,
-        cancelRep: bothExtended ? fault : null,
+        fault: armsObs ? fault : (ln > g.leanMax ? '上身保持企直' : null),
+        cancelRep: armsObs && bothExtended ? fault : null,
         dbg: { 左手踭: eL, 右手踭: eR, 前傾: ln, 轉身: yaw },
       };
     },
@@ -1011,11 +1088,14 @@ export const EXERCISES = {
       const c = centers(f);
       const yaw = estimateYawDeg(f, base);
       const k2 = kneeAngle2(f), k3 = kneeAngle3(f);
+      const minV = CONFIG.minVisPlay ?? 0.32;
+      const lAnkObs = observed(lf, LM.lAnkle, minV), rAnkObs = observed(lf, LM.rAnkle, minV);
+      const bothFeetObs = lAnkObs && rAnkObs;
       const airL = estimateFootAir(lf, base, 0);
       const airR = estimateFootAir(lf, base, 1);
-      const grounded = base.leg ? (airL <= 0.035 && airR <= 0.035) : true;
+      const grounded = bothFeetObs && (base.leg ? (airL <= 0.035 && airR <= 0.035) : true);
       const straight = k2 >= g.restKnee && upright(c, 22) && grounded;
-      if (straight && !base.frozen) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+      if (straight && !base.frozen && bothFeetObs) sampleStanding(f, base, { slow: base.samples.length >= 25 });
 
       const drop = base.leg ? (c.hip.y - base.hipY) / base.leg : 0;
       const hipRise = base.leg ? (base.hipY - lf.p[LM.lHip].y * 0.5 - lf.p[LM.rHip].y * 0.5) / base.leg : 0;
@@ -1028,30 +1108,31 @@ export const EXERCISES = {
 
       const ln = leanAngle(c);
       const outTop = lf.p[LM.nose].y < 0.01;
-      const lAnkOk = seen(lf, LM.lAnkle, 0.32), rAnkOk = seen(lf, LM.rAnkle, 0.32);
-      const lAir = airL >= th.air;
-      const rAir = airR >= th.air;
-      const bothAir = (lAnkOk || rAnkOk)
-        && (!lAnkOk || lAir) && (!rAnkOk || rAir)
-        && hipRise >= th.hipRise && !outTop;
-      const singleFootAir = seen(lf, LM.lAnkle, 0.40) && seen(lf, LM.rAnkle, 0.40)
+      const lAir = lAnkObs && airL >= th.air;
+      const rAir = rAnkObs && airR >= th.air;
+      // Both feet MUST be directly observed airborne; an occluded grounded foot can NEVER count as airborne.
+      const bothAir = bothFeetObs && lAir && rAir && hipRise >= th.hipRise && !outTop;
+      const singleFootAir = bothFeetObs && seen(lf, LM.lAnkle, 0.40) && seen(lf, LM.rAnkle, 0.40)
         && (lAir !== rAir) && Math.abs(airL - airR) >= th.air * 0.6;
       const hipMovingUp = base.prevHipY != null ? (base.prevHipY - c.hip.y) > 0.002 : false;
       base.prevHipY = c.hip.y;
 
       const settled = grounded && k2 >= g.restKnee && Math.abs(drop) <= g.restDrop && upright(c, 25);
       const bottom = squatP >= 1 && grounded && ln <= g.leanMax;
-      const takeoff = k2 >= g.takeoffKnee && (hipMovingUp || hipRise > 0 || ((!lAnkOk || airL > 0.015) && (!rAnkOk || airR > 0.015)));
+      const takeoff = bothFeetObs && k2 >= g.takeoffKnee && (hipMovingUp || hipRise > 0 || (airL > 0.015 && airR > 0.015));
 
       const sizeMsg = standingSize(f);
       return {
         ok: true, valid: true,
         ch: [{ p: Math.max(squatP, bothAir ? 1.15 : 0), rest: settled }],
-        ready: straight && !sizeMsg && !outTop && f.p[LM.nose].y > 0.12,
+        occluded: !bothFeetObs,
+        occludedHint: !bothFeetObs ? '睇唔清雙腳，請確保雙腳入鏡' : null,
+        ready: straight && !sizeMsg && !outTop && f.p[LM.nose].y > 0.12 && bothFeetObs,
         hint: outTop ? '跳出咗畫面頂，請行後少少' : (sizeMsg || (f.p[LM.nose].y <= 0.12 ? '頭頂空間唔夠起跳，請行後少少' : (straight ? null : '請企直'))),
         fault: ln > g.leanMax ? '唔好彎腰，要屈膝蹲低再跳' : null,
         phaseSignals: {
           squatP, drop, hipRise, k2, airL, airR, grounded, settled, bottom, takeoff, bothAir, singleFootAir, outTop,
+          footOccluded: !bothFeetObs,
         },
         dbg: { '蹲幅%': squatP * 100, '左離地%': airL * 100, '右離地%': airR * 100, '髖升%': hipRise * 100, 膝角: k2, 轉身: yaw },
       };
