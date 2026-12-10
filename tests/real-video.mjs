@@ -54,8 +54,8 @@ function buildVideo(name, seq) {
 const cyc = (n, up, rest, d, upB = rest, restB = rest) => Array(n).fill([[up, upB, d], [rest, restB, d]]).flat();
 const solo = (seq) => seq.map(([a, , d]) => [a, null, d]);
 
-// Two-window hold video: fast hosts calibrate during the first 11s stand and hold in the first 7.5s window;
-// heavily loaded hosts that finish model init later cleanly calibrate during the second 10s stand and hold in the second 7.5s window.
+// Multi-window hold video: fast hosts calibrate during the first 12s stand and hold in the first 8s window;
+// heavily loaded hosts that finish model init later cleanly calibrate during the 2nd or 3rd 10s stand and hold in the following 8s window.
 const SCENARIOS = {
   squat: {
     setup: { players: 1, ex: 'squat', repMode: 'free' },
@@ -74,12 +74,12 @@ const SCENARIOS = {
   },
   squat_hold: {
     setup: { players: 1, ex: 'squat_hold', holdMode: 'endurance' },
-    seq: solo([['sq_stand', 0, 11], ['sq_bottom', 0, 7.5], ['sq_stand', 0, 10], ['sq_bottom', 0, 7.5], ['sq_stand', 0, 45]]),
+    seq: solo([['sq_stand', 0, 12], ['sq_bottom', 0, 8.0], ['sq_stand', 0, 10], ['sq_bottom', 0, 8.0], ['sq_stand', 0, 10], ['sq_bottom', 0, 8.0], ['sq_stand', 0, 35]]),
     hold: true,
   },
   single_leg_balance: {
     setup: { players: 1, ex: 'single_leg_balance', holdMode: 'endurance' },
-    seq: solo([['sq_stand', 0, 11], ['knee_high', 0, 7.5], ['sq_stand', 0, 10], ['knee_high', 0, 7.5], ['sq_stand', 0, 45]]),
+    seq: solo([['sq_stand', 0, 12], ['knee_high', 0, 8.0], ['sq_stand', 0, 10], ['knee_high', 0, 8.0], ['sq_stand', 0, 10], ['knee_high', 0, 8.0], ['sq_stand', 0, 35]]),
     hold: true,
   },
 };
@@ -122,12 +122,13 @@ for (const [name, sc] of Object.entries(SCENARIOS)) {
 
     let ok = false, detail = '';
     if (sc.hold) {
-      await p.waitForSelector('#result:not(.hidden)', { timeout: 60000 });
+      await p.waitForSelector('#result:not(.hidden)', { timeout: 90000 });
       const txt = await p.locator('#resultPlayers .s').textContent();
+      const desc = (await p.locator('#resultPlayers .d').textContent())?.trim() || '';
       const secs = Number(txt.replace(/[^\d.]/g, ''));
       await p.screenshot({ path: join(shotDir, `real-${modelArg}-${name}.png`) });
       ok = secs >= 3.5 && secs <= 9.0;
-      detail = `耐力有效計時 ${secs} 秒`;
+      detail = `耐力有效計時 ${secs} 秒（${desc}）`;
     } else {
       const seen = [];
       const t0 = Date.now();

@@ -1,5 +1,22 @@
-// Playwright 瀏覽器端到端測試（使用本機 ?sim 確定性時鐘，覆蓋 10 款動作、模式、雙人、重鎖、錯誤處理、隔離儲存、按鈕無 emoji 及四種視窗尺寸）
+// Playwright 瀏覽器端到端測試（使用本機 ?sim 確定性時鐘，覆蓋 10 款動作、模式、雙人、重鎖、錯誤處理、隔離儲存、按鈕無 emoji 及五種視窗尺寸）
 import { test, expect } from '@playwright/test';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+
+const CUSTOM_SHOT_DIR = process.env.STAND_SPORT_SCREENSHOT_DIR || null;
+function shotPath(testInfo, name) {
+  if (CUSTOM_SHOT_DIR) {
+    mkdirSync(CUSTOM_SHOT_DIR, { recursive: true });
+    return join(CUSTOM_SHOT_DIR, name);
+  }
+  return testInfo.outputPath(name);
+}
+
+function rectOverlap(a, b) {
+  const ix = Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0));
+  const iy = Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
+  return ix * iy;
+}
 
 async function driveSync(page, plans) {
   await page.evaluate(async (plans) => {
@@ -135,7 +152,7 @@ test('紮馬撐住＆金雞獨立：倒數挑戰達標自動完成', async ({ pa
   }
 });
 
-test('雙人對戰：左 5 右 3 準確分區，旁觀者唔計；目標賽同幀達標判平手', async ({ page }) => {
+test('雙人對戰：左 5 右 3 準確分區，旁觀者唔計且標籤不壓玩家框；目標賽同幀達標判平手', async ({ page }, testInfo) => {
   await setupGame(page, { players: 2, ex: 'squat', mode: 'free', names: ['大文', '小芬'] });
   await driveSync(page, [
     { move: 'squat', segments: [...READY, ...reps(5, 0.35), [0, 0.3]], opts: L },
@@ -143,7 +160,18 @@ test('雙人對戰：左 5 右 3 準確分區，旁觀者唔計；目標賽同�
     { move: 'squat', segments: [...READY, ...reps(6, 0.3), [0, 0.3]], opts: { cx: 0.51, s: 0.34, floor: 0.62 } },
   ]);
   expect(await page.evaluate(() => window.__standSport.scores)).toEqual([5, 3]);
-  await page.screenshot({ path: 'test-results/play-2p.png' });
+  // Verify bystander '旁觀（唔計）' label does not collide with locked player boxes or labels
+  const layout = await page.evaluate(() => window.__standSport.overlayLayout);
+  const byLbl = layout.labels.find((l) => l.kind === 'bystander');
+  expect(byLbl, '應繪製旁觀者標籤').toBeTruthy();
+  expect(byLbl.text).toContain('旁觀');
+  for (const pb of layout.playerBoxes) {
+    expect(rectOverlap(byLbl, pb), '旁觀標籤不可壓在玩家框上').toBe(0);
+  }
+  for (const pl of layout.labels.filter((l) => l.kind === 'player')) {
+    expect(rectOverlap(byLbl, pl), '旁觀標籤不可重疊玩家標籤').toBe(0);
+  }
+  await page.screenshot({ path: shotPath(testInfo, 'play-2p.png') });
 
   // 雙人目標賽同時達標 -> 平手
   await setupGame(page, { players: 2, ex: 'squat', mode: 'target', limit: 10, names: ['甲', '乙'] });
@@ -264,7 +292,7 @@ test('延遲取得鏡頭權限時返回首頁：晚到串流必須立即停止�
   await expect(page.locator('#home')).toBeVisible();
 });
 
-test('四種視窗尺寸版面（1440x900、1366x768、390x844、320x640、844x390）：無橫向溢出、比分不遮蓋', async ({ page }) => {
+test('五種視窗尺寸版面（1440x900、1366x768、390x844、320x640、844x390）：無橫向溢出、比分卡不遮蓋人物框標籤', async ({ page }, testInfo) => {
   const sizes = [
     ['desktop-1440', 1440, 900],
     ['desktop-1366', 1366, 768],
@@ -277,7 +305,7 @@ test('四種視窗尺寸版面（1440x900、1366x768、390x844、320x640、844x3
     await page.goto('/?sim');
     const overflowHome = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
     expect(overflowHome, `${tag} home overflow`).toBe(false);
-    await page.screenshot({ path: `test-results/home-${tag}.png`, fullPage: true });
+    await page.screenshot({ path: shotPath(testInfo, `home-${tag}.png`), fullPage: true });
 
     await setupGame(page, { players: 2, ex: 'squat', mode: 'free' });
     await driveSync(page, [
@@ -289,12 +317,28 @@ test('四種視窗尺寸版面（1440x900、1366x768、390x844、320x640、844x3
     const a = await page.locator('#pp0').boundingBox();
     const b = await page.locator('#pp1').boundingBox();
     expect(a.x + a.width).toBeLessThanOrEqual(b.x + 2);
-    await page.screenshot({ path: `test-results/play-${tag}.png` });
+
+    // Verify player labels avoid HUD scorecards (#pp0, #pp1, .center-box) — specifically fixes 320x640 overlap
+    const hudCheck = await page.evaluate(() => {
+      const stageR = document.querySelector('#stage').getBoundingClientRect();
+      const hudRects = [...document.querySelectorAll('#game .hud .pp, #game .hud .center-box')].map((el) => {
+        const r = el.getBoundingClientRect();
+        return { x0: r.left - stageR.left, y0: r.top - stageR.top, x1: r.right - stageR.left, y1: r.bottom - stageR.top };
+      });
+      return { hudRects, labels: window.__standSport.overlayLayout.labels };
+    });
+    expect(hudCheck.labels.length, `${tag} should draw 2 player labels`).toBe(2);
+    for (const lbl of hudCheck.labels) {
+      for (const h of hudCheck.hudRects) {
+        expect(rectOverlap(lbl, h), `${tag} player label "${lbl.text}" must not overlap HUD card`).toBe(0);
+      }
+    }
+    await page.screenshot({ path: shotPath(testInfo, `play-${tag}.png`) });
   }
 });
 
-test('除錯骨架面板（A7 重做回歸）：人物框貼近底部時多行文字零重疊、避開 HUD 與提示、全中文狀態並分列左右可見度', async ({ page }) => {
-  for (const [tag, width, height] of [['desktop-1440', 1440, 900], ['mobile-390', 390, 844]]) {
+test('除錯骨架面板（A7 及手機可摺疊回歸）：桌面零重疊；手機預設摺疊於底部半透明不遮骨架與分數卡，展開後全中文零重疊', async ({ page }, testInfo) => {
+  for (const [tag, width, height] of [['desktop-1440', 1440, 900], ['mobile-390', 390, 844], ['mobile-320', 320, 640]]) {
     await page.setViewportSize({ width, height });
     await page.goto('/?sim');
     await page.evaluate(() => {
@@ -310,7 +354,27 @@ test('除錯骨架面板（A7 重做回歸）：人物框貼近底部時多行�
 
     const panel = page.locator('#debug0');
     await expect(panel).toBeVisible();
-    const txt = await panel.textContent();
+    const hudBox = await page.locator('#pp0').boundingBox();
+    const stageBox = await page.locator('#stage').boundingBox();
+
+    if (width <= 640) {
+      // Mobile portrait: default collapsed to 1-line compact bar at bottom of stage (clear of HUD and center skeleton)
+      const collapsedBox = await panel.boundingBox();
+      expect(collapsedBox.height, `${tag} collapsed debug bar <= 48px`).toBeLessThanOrEqual(48);
+      expect(collapsedBox.y, `${tag} collapsed debug bar docked below stage midpoint`).toBeGreaterThan(stageBox.y + stageBox.height * 0.55);
+      expect(collapsedBox.y, `${tag} collapsed debug bar below HUD`).toBeGreaterThanOrEqual(hudBox.y + hudBox.height - 2);
+      const toastBoxCollapsed = await page.locator('#toast0').boundingBox();
+      if (toastBoxCollapsed && toastBoxCollapsed.height > 0) {
+        expect(toastBoxCollapsed.y + toastBoxCollapsed.height, `${tag} toast above collapsed debug bar`).toBeLessThanOrEqual(collapsedBox.y + 2);
+      }
+      await expect(panel.locator('.dbg-toggle')).toHaveText('展開');
+      await page.screenshot({ path: shotPath(testInfo, `debug-${tag}-collapsed.png`) });
+      // Click toggle to expand detailed rows
+      await panel.locator('.dbg-toggle').click();
+      await expect(panel.locator('.dbg-toggle')).toHaveText('收合');
+    }
+
+    const txt = await panel.locator('.dbg-rows').textContent();
     expect(txt, `${tag} 應含追蹤中文`).toContain('追蹤：鎖定');
     expect(txt, `${tag} 應分列左可見`).toContain('左可見：');
     expect(txt, `${tag} 應分列右可見`).toContain('右可見：');
@@ -328,17 +392,20 @@ test('除錯骨架面板（A7 重做回歸）：人物框貼近底部時多行�
       expect(rowBoxes[i].top, `${tag} row ${i} should not overlap row ${i - 1}`).toBeGreaterThanOrEqual(rowBoxes[i - 1].bottom - 1);
     }
 
-    // Verify #debug0 does not overlap top HUD (#pp0) or bottom toast (#toast0) and stays inside viewport
+    // Verify #debug0 does not overlap top HUD (#pp0) or toast (#toast0) and stays inside viewport
     const pBox = await panel.boundingBox();
-    const hudBox = await page.locator('#pp0').boundingBox();
     const toastBox = await page.locator('#toast0').boundingBox();
     expect(pBox.y, `${tag} debug panel below HUD`).toBeGreaterThanOrEqual(hudBox.y + hudBox.height - 2);
     expect(pBox.x + pBox.width, `${tag} debug panel inside viewport right`).toBeLessThanOrEqual(width + 1);
     if (toastBox && toastBox.height > 0) {
-      expect(pBox.y + pBox.height, `${tag} debug panel above bottom toast`).toBeLessThanOrEqual(toastBox.y + 2);
+      if (width <= 640) {
+        expect(toastBox.y + toastBox.height, `${tag} toast above expanded bottom debug panel`).toBeLessThanOrEqual(pBox.y + 2);
+      } else {
+        expect(pBox.y + pBox.height, `${tag} debug panel above bottom toast`).toBeLessThanOrEqual(toastBox.y + 2);
+      }
     }
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
     expect(overflow, `${tag} debug overflow`).toBe(false);
-    await page.screenshot({ path: `test-results/debug-${tag}.png` });
+    await page.screenshot({ path: shotPath(testInfo, `debug-${tag}.png`) });
   }
 });

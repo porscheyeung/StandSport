@@ -168,10 +168,11 @@ test('旋轉矩陣 1：深蹲（squat）0°/±20°/±35°/±50° 全部準確 5 
     assert.equal(runRotated('squat', lifts, { yawDeg: 35, level }).score, 0, `squat ${level} +35° 抬腳應為 0`);
   }
 
-  // Sol anti-cheat: 50° side-angle squat lifting far foot at bottom (both visible and occluded vis=0.18) -> 0
-  // plus sustained bottom far-foot occlusion without visible grounding evidence -> 0 (conservative)
+  // Sol & Opus paired occlusion test at 50°:
+  // - visible_lift, occluded_lift_018, and sustained_occluded_085 (>0.70s grace) MUST be 0 on all 3 levels
+  // - brief_occluded_030 (valid squat with 0.30s <= 0.70s far-foot occlusion at bottom) MUST score 4/4 on all 3 levels
   for (const level of ['easy', 'standard', 'strict']) {
-    for (const mode of ['visible_lift', 'occluded_lift_018', 'sustained_occluded_018']) {
+    for (const mode of ['visible_lift', 'occluded_lift_018', 'sustained_occluded_085', 'brief_occluded_030']) {
       const pl = createPlayer({ exercise: 'squat', level });
       let t = 0;
       for (let i = 0; i < 15; i++) {
@@ -179,19 +180,26 @@ test('旋轉矩陣 1：深蹲（squat）0°/±20°/±35°/±50° 全部準確 5 
         pl.update([projectRotatedPose(standing(), { yawDeg: 0 })], t, 1, 'ready');
       }
       pl.resetForPlay();
+      const holdFrames = mode === 'sustained_occluded_085' ? 28 : 10;
       for (let rep = 0; rep < 4; rep++) {
-        for (let i = 0; i < 36; i++) {
+        const totalF = 12 + holdFrames + 12 + 6;
+        for (let i = 0; i < totalF; i++) {
           t += 1 / 30;
-          const k = i < 12 ? i / 12 : i < 20 ? 1 : Math.max(0, 1 - (i - 20) / 12);
+          const k = i < 12 ? i / 12 : i < 12 + holdFrames ? 1 : Math.max(0, 1 - (i - 12 - holdFrames) / 12);
           const lm = standing({ bend: 48 * k });
-          if (k > 0.7 && mode !== 'sustained_occluded_018') {
+          if (k > 0.7 && (mode === 'visible_lift' || mode === 'occluded_lift_018')) {
             lm[28].y -= 0.14; lm[30].y -= 0.14; lm[32].y -= 0.14;
           }
-          const farVis = mode === 'visible_lift' ? 0.65 : (k > 0.55 ? 0.18 : 0.45);
+          let farVis = 0.45;
+          if (mode === 'visible_lift') farVis = 0.65;
+          else if (mode === 'occluded_lift_018') farVis = k > 0.55 ? 0.18 : 0.45;
+          else if (mode === 'sustained_occluded_085') farVis = i >= 12 && i < 12 + holdFrames ? 0.18 : 0.45;
+          else if (mode === 'brief_occluded_030') farVis = i >= 12 && i < 21 ? 0.18 : 0.45; // 9f = 0.30s
           pl.update([projectRotatedPose(lm, { yawDeg: 50, farVis })], t, 1, 'play');
         }
       }
-      assert.equal(pl.score, 0, `squat 50° ${level} ${mode} 應為 0，實得 ${pl.score}`);
+      const expected = mode === 'brief_occluded_030' ? 4 : 0;
+      assert.equal(pl.score, expected, `squat 50° ${level} ${mode} 應為 ${expected}，實得 ${pl.score}`);
     }
   }
 });
@@ -254,14 +262,21 @@ test('旋轉矩陣 4：企立交錯碰膝（cross_crunch）0°/±20°/±35°/±5
   }
 });
 
-test('旋轉矩陣 5：紮馬撐住（squat_hold）0°/±20°/±35°/±50° 全部準確 ~5 秒（含遠側遮擋），站立反例 0', () => {
-  const seq = Array.from({ length: 160 }, (_, i) => ({ t: (i + 1) / 30, lm: standing({ bend: 46 }) }));
+test('旋轉矩陣 5：紮馬撐住（squat_hold）0°/±20°/±35°/±50° 全部準確 ~5 秒（含短暫遠側遮擋），站立及遮擋抬腳反例 0', () => {
+  const seq = Array.from({ length: 165 }, (_, i) => ({ t: (i + 1) / 30, lm: standing({ bend: 46 }) }));
   for (const yawDeg of ANGLES) {
-    const r = runRotated('squat_hold', seq, { yawDeg, warmupLm: standing({ bend: 0 }), farLegOcclude: true });
-    assert.ok(r.score >= 4.6 && r.score <= 5.4, `squat_hold yaw=${yawDeg}° 預期約 5.0s，實得 ${r.score}`);
+    const r = runRotated('squat_hold', seq, { yawDeg, warmupLm: standing({ bend: 0 }), farLegBriefOcclude: true });
+    assert.ok(r.score >= 4.4 && r.score <= 5.5, `squat_hold yaw=${yawDeg}° 預期約 5.0s（扣除短暫遮擋），實得 ${r.score}`);
   }
   const standOnly = Array.from({ length: 90 }, (_, i) => ({ t: (i + 1) / 30, lm: standing({ bend: 0 }) }));
   assert.equal(runRotated('squat_hold', standOnly, { yawDeg: 35, warmupLm: standing({ bend: 0 }) }).score, 0, 'squat_hold +35° 企直唔計');
+  // 50° lifted far foot while occluded -> 0s
+  const liftedFar = Array.from({ length: 120 }, (_, i) => {
+    const lm = standing({ bend: 46 });
+    lm[28].y -= 0.12; lm[30].y -= 0.12; lm[32].y -= 0.12;
+    return { t: (i + 1) / 30, lm };
+  });
+  assert.equal(runRotated('squat_hold', liftedFar, { yawDeg: 50, warmupLm: standing({ bend: 0 }), farLegOcclude: true }).score, 0, 'squat_hold 50° 遮擋抬腳唔計');
 });
 
 test('旋轉矩陣 6：金雞獨立（single_leg_balance）0°/±20°/±35°/±50° 全部準確 ~5 秒（含標籤對調），靠小腿反例 0', () => {
@@ -321,14 +336,16 @@ test('旋轉矩陣 9：對角出拳（cross_punch）0°/±20°/±35°/±50° 全
   assert.equal(runRotated('cross_punch', both, { yawDeg: -35, warmupLm: crossPunchPose(0) }).score, 0, 'cross_punch -35° 雙手齊揮唔計');
 });
 
-test('旋轉矩陣 10：深蹲跳（squat_jump）0°/±20°/±35°/±50° 全部準確 4 下（含遠側遮擋），反例 0', () => {
+test('旋轉矩陣 10：深蹲跳（squat_jump）0°/±20°/±35°/±50° 全部準確 4 下（含短暫遠側遮擋），反例及遮擋單腳跳 0', () => {
   const seq = makeSquatJumpSeq(4);
   for (const yawDeg of ANGLES) {
-    const r = runRotated('squat_jump', seq, { yawDeg, farLegOcclude: true });
+    const r = runRotated('squat_jump', seq, { yawDeg, farLegBriefOcclude: true });
     assert.equal(r.score, 4, `squat_jump yaw=${yawDeg}° 應得 4 下，實得 ${r.score}`);
   }
   const sqOnly = timeline('squat', [[0, 0.2], ...reps(3), [0, 0.2]]);
   assert.equal(runRotated('squat_jump', sqOnly, { yawDeg: 35 }).score, 0, 'squat_jump +35° 只蹲唔跳唔計');
+  const singleLegOcc = makeSquatJumpSeq(3, { singleLeg: true });
+  assert.equal(runRotated('squat_jump', singleLegOcc, { yawDeg: 50, farLegOcclude: true }).score, 0, 'squat_jump 50° 遮擋貼地腳單腳跳唔計');
 });
 
 test('過度轉身提示（C5）：側身 >60°（±72°）時需要正面嘅動作顯示「請面向鏡頭」而非靜默不計', () => {

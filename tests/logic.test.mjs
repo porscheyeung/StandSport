@@ -430,6 +430,34 @@ test('v1.1 追蹤穩定性（A1/A2）：軀幹配對在 30fps 及 5fps 開合跳
   assert.equal(sq5.pl.tracker.lost, false, 'squat 5fps 不應失鎖');
   assert.equal(sq5.score, 5, 'squat 5fps 應計 5 下');
 
+  // 5fps Squat Jump: separate per-frame lock assertion AND scoring assertion (matching test title)
+  {
+    const plJ5 = createPlayer({ exercise: 'squat_jump', level: 'easy' });
+    let tj = 0;
+    for (let i = 0; i < 8; i++) {
+      tj += 1 / 5;
+      plJ5.update([{ lm: standing(), world: null }], tj, 1, 'ready');
+    }
+    plJ5.resetForPlay();
+    for (let i = 0; i < 5; i++) {
+      tj += 1 / 5;
+      const r = plJ5.update([{ lm: standing(), world: null }], tj, 1, 'play');
+      assert.equal(r.lost, false, `squat_jump 5fps 準備幀 ${i} 不應失鎖`);
+      assert.equal(r.trackState, 'locked', `squat_jump 5fps 準備幀 ${i} 應維持鎖定`);
+    }
+    const keys5 = [0.4, 1.0, 1.0, 1.5, 2.0, 2.6, 3.0, 3.0, 3.0];
+    for (let rep = 0; rep < 3; rep++) {
+      for (const [fi, k] of keys5.entries()) {
+        tj += 1 / 5;
+        const r = plJ5.update([{ lm: squatJumpPose(k), world: null }], tj, 1, 'play');
+        assert.equal(r.lost, false, `squat_jump 5fps 第 ${rep + 1} 下幀 ${fi} 不應失鎖`);
+        assert.equal(r.trackState, 'locked', `squat_jump 5fps 第 ${rep + 1} 下幀 ${fi} 應維持鎖定`);
+        assert.equal(r.index, 0, `squat_jump 5fps 第 ${rep + 1} 下幀 ${fi} 應鎖定索引 0`);
+      }
+    }
+    assert.equal(plJ5.score, 3, `squat_jump 5fps 應準確計 3 下，實得 ${plJ5.score}`);
+  }
+
   // Overlapping duplicate skeletons (same person detected twice by MediaPipe) -> deduped, never lost, no double count
   const dupLm = (lm) => lm.map((p) => ({ x: p.x + 0.015, y: p.y + 0.012, z: p.z, visibility: Math.max(0.2, (p.visibility ?? 0.99) * 0.72) }));
   const ded = dedupePoses([
@@ -913,24 +941,279 @@ test('v1.1 建議優化：低幀率（6/8/10fps）深蹲跳準確計數；耐力
     assert.equal(pl.score, 3, `squat_jump ${fps}fps 應準確計 3 下，實得 ${pl.score}`);
   }
 
-  // Hold low-frequency fixed interval (0.40s = 2.5fps) + occasional 0.45s delay vs true 0.80s freeze (> holdMaxDt=0.55s)
-  const slowFrames = [];
-  let th = 0;
-  for (let i = 0; i < 8; i++) { th += 0.40; slowFrames.push({ t: th, lm: standing({ bend: 46 }) }); } // 0.4 acquire + 2.8s hold
-  th += 0.45; // single inference lag (<= 0.55s) -> continues
-  slowFrames.push({ t: th, lm: standing({ bend: 46 }) });
-  for (let i = 0; i < 3; i++) { th += 0.40; slowFrames.push({ t: th, lm: standing({ bend: 46 }) }); }
-  const rOk = runPlayer('squat_hold', slowFrames, { level: 'easy', moveForWarmup: () => standing({ bend: 0 }) });
-  assert.equal(rOk.pl.counter.ended, false, '偶發 0.45s 推論延遲不應誤判停格');
-  assert.ok(rOk.score >= 4.0 && rOk.score <= 4.7, `低頻率有效時間應準確累加，實得 ${rOk.score}`);
+  // Hold low-frequency fixed interval (0.40s = 2.5fps) + recoverable temporary inference pause (1.20s / 1.80s)
+  // vs true freeze (> holdStallTimeout 2.50s, e.g. 3.0s)
+  for (const [ex, goodFn, warmFn] of [
+    ['squat_hold', () => standing({ bend: 46 }), () => standing({ bend: 0 })],
+    ['single_leg_balance', () => balancePose(1, { side: 'l' }), () => standing({ armsOut: true })],
+  ]) {
+    const slowFrames = [];
+    let th = 0;
+    for (let i = 0; i < 8; i++) { th += 0.40; slowFrames.push({ t: th, lm: goodFn() }); } // 0.4 acquire + 2.4s hold
+    th += 1.20; // recoverable CPU inference stall (> 0.55s, <= 2.50s): pauses without ending, adds 0.0s!
+    slowFrames.push({ t: th, lm: goodFn() });
+    for (let i = 0; i < 4; i++) { th += 0.40; slowFrames.push({ t: th, lm: goodFn() }); } // +1.6s hold
+    th += 1.80; // second recoverable stall: pauses without ending, adds 0.0s!
+    slowFrames.push({ t: th, lm: goodFn() });
+    for (let i = 0; i < 3; i++) { th += 0.40; slowFrames.push({ t: th, lm: goodFn() }); } // +1.2s hold
+    const rOk = runPlayer(ex, slowFrames, { level: 'easy', moveForWarmup: warmFn });
+    assert.equal(rOk.pl.counter.ended, false, `${ex} 可恢復的 1.2s/1.8s 推論延遲不應直接結算整局`);
+    // Total verified time should be ~2.4 + 1.6 + 1.2 = 5.2s (NEVER crediting the 1.2s + 1.8s = 3.0s stall!)
+    assert.ok(rOk.score >= 4.7 && rOk.score <= 5.6, `${ex} 推論暫停不應補計空檔（預期 ~5.2s，實得 ${rOk.score}）`);
 
-  // True freeze (0.80s > 0.55s) must terminate immediately WITHOUT crediting the 0.80s gap
-  const freezeFrames = [];
-  th = 0;
-  for (let i = 0; i < 6; i++) { th += 0.40; freezeFrames.push({ t: th, lm: standing({ bend: 46 }) }); } // ~2.0s hold
-  th += 0.80; // true freeze
-  freezeFrames.push({ t: th, lm: standing({ bend: 46 }) });
-  const rFrz = runPlayer('squat_hold', freezeFrames, { level: 'easy', moveForWarmup: () => standing({ bend: 0 }) });
-  assert.equal(rFrz.pl.counter.ended, true, '超過 holdMaxDt (0.55s) 真正停格應結算');
-  assert.ok(rFrz.score <= 2.1, `停格空檔 0.80s 必須計為 0 秒，實得 ${rFrz.score}`);
+    // True freeze (3.0s > holdStallTimeout 2.50s) MUST terminate immediately WITHOUT crediting the 3.0s gap
+    const freezeFrames = [];
+    th = 0;
+    for (let i = 0; i < 6; i++) { th += 0.40; freezeFrames.push({ t: th, lm: goodFn() }); } // ~1.6s hold
+    th += 3.00; // true freeze
+    freezeFrames.push({ t: th, lm: goodFn() });
+    const rFrz = runPlayer(ex, freezeFrames, { level: 'easy', moveForWarmup: warmFn });
+    assert.equal(rFrz.pl.counter.ended, true, `${ex} 超過 holdStallTimeout (2.50s) 真正停格應結算`);
+    assert.ok(rFrz.pl.counter.endReason?.includes('影像停止更新'), `${ex} 應註明影像停止更新`);
+    assert.ok(rFrz.score <= 2.1, `${ex} 停格空檔 3.0s 必須計為 0 秒，實得 ${rFrz.score}`);
+  }
+});
+
+test('v1.1 重做2回歸：單腳／關鍵點遮擋凍結進度成對對照（無遮擋 vs 遮擋；全 10 款動作覆蓋）', () => {
+  const hidePts = (lm, indices, vis = 0.10) => lm.map((p, i) => (indices.includes(i) ? { ...p, visibility: vis } : { ...p }));
+
+  // 1. 深蹲（重現 Opus occ.mjs）：蹲底單腳踝 (28,30,32) vis=0.1/0.25/0.3 持續 0.15s 及 0.30s 不取消，仍計 3/3；
+  //    遮擋期間不可完成計數；>0.70s 遮擋取消
+  for (const level of ['easy', 'standard', 'strict']) {
+    const baseSeq = timeline('squat', [[0, 0.25], ...reps(3, 0.45, 0.45, 1, 0.20), [0, 0.25]]);
+    assert.equal(runPlayer('squat', baseSeq, { level }).score, 3, `squat ${level} 無遮擋應為 3/3`);
+    for (const vis of [0.10, 0.25, 0.30]) {
+      for (const durSec of [0.15, 0.30]) {
+        const occFrames = Math.round(durSec * 30);
+        // Mark bottom frames of each rep (k >= 0.99, first occFrames frames)
+        let streak = 0;
+        const occSeq = baseSeq.map((fr) => {
+          if (fr.k >= 0.99) {
+            streak++;
+            if (streak <= occFrames) return { ...fr, lm: hidePts(fr.lm, [28, 30, 32], vis) };
+          } else {
+            streak = 0;
+          }
+          return fr;
+        });
+        assert.equal(runPlayer('squat', occSeq, { level }).score, 3, `squat ${level} 蹲底右腳踝 vis=${vis} 持續 ${durSec}s 應凍結不取消，得 3/3`);
+      }
+    }
+    // Occluded during return-to-rest MUST NOT complete rep until visible again
+    const plHoldRest = createPlayer({ exercise: 'squat', level });
+    let t = 0;
+    for (let i = 0; i < 15; i++) { t += 1 / 30; plHoldRest.update([{ lm: standing(), world: null }], t, 1, 'ready'); }
+    plHoldRest.resetForPlay();
+    for (const fr of timeline('squat', [[0, 0.2], [1, 0.45], [1, 0.15], [0, 0.45]])) {
+      t += 1 / 30;
+      const lm = fr.k < 0.25 ? hidePts(fr.lm, [28, 30, 32], 0.10) : fr.lm;
+      plHoldRest.update([{ lm, world: null }], t, 1, 'play');
+    }
+    // Standing still with right foot hidden for 0.30s -> MUST still be 0 during occlusion!
+    for (let i = 0; i < 9; i++) {
+      t += 1 / 30;
+      plHoldRest.update([{ lm: hidePts(standing(), [28, 30, 32], 0.10), world: null }], t, 1, 'play');
+    }
+    assert.equal(plHoldRest.score, 0, `squat ${level} 遮擋期間不可完成計數`);
+    // Foot reappears grounded -> completes +1!
+    for (let i = 0; i < 5; i++) {
+      t += 1 / 30;
+      plHoldRest.update([{ lm: standing(), world: null }], t, 1, 'play');
+    }
+    assert.equal(plHoldRest.score, 1, `squat ${level} 腳重新可見並貼地後應完成 +1`);
+
+    // >0.70s (0.85s) single-foot occlusion at bottom MUST cancel rep -> 0/3
+    const longOccSeq = timeline('squat', [[0, 0.2], [1, 0.45], [1, 0.90], [0, 0.45], [0, 0.2]]).map((fr) =>
+      fr.k >= 0.99 ? { ...fr, lm: hidePts(fr.lm, [28, 30, 32], 0.10) } : fr
+    );
+    assert.equal(runPlayer('squat', longOccSeq, { level }).score, 0, `squat ${level} 超過 0.70s 遮擋應取消`);
+  }
+
+  // 2. 深蹲跳（重現 Sol independent.mjs jump + grace 成對對照）
+  const makeJumpSeq = (n, { singleLeg = false, hideGrounded = false, preOccMode = null, preOccSecs = 0 } = {}) => {
+    const out = [];
+    let t = 0;
+    const push = (lm) => { t += 1 / 30; out.push({ t, lm }); };
+    for (let i = 0; i < 8; i++) push(standing());
+    for (let r = 0; r < n; r++) {
+      for (let i = 1; i <= 12; i++) {
+        let lm = squatJumpPose(i / 12, { singleLeg });
+        push(lm);
+        if (i === 7 && preOccMode) {
+          const nf = Math.round(preOccSecs * 30);
+          for (let g = 0; g < nf; g++) {
+            push(preOccMode === 'null' ? null : hidePts(lm, [28, 30, 32], 0.10));
+          }
+        }
+      }
+      for (let i = 0; i < 3; i++) push(squatJumpPose(1, { singleLeg }));
+      for (let i = 1; i <= 10; i++) {
+        let lm = squatJumpPose(1 + i / 10, { singleLeg });
+        if (hideGrounded) lm = hidePts(lm, [28, 30, 32], 0.10);
+        push(lm);
+      }
+      for (let i = 0; i < 4; i++) {
+        let lm = squatJumpPose(2, { singleLeg });
+        if (hideGrounded) lm = hidePts(lm, [28, 30, 32], 0.10);
+        push(lm);
+      }
+      for (let i = 1; i <= 8; i++) push(squatJumpPose(2 + i / 8, { singleLeg }));
+      for (let i = 0; i < 8; i++) push(squatJumpPose(3, { singleLeg }));
+    }
+    return out;
+  };
+  // Paired single-leg jump: visible vs hidden grounded foot -> BOTH 0!
+  assert.equal(runPlayer('squat_jump', makeJumpSeq(3, { singleLeg: true, hideGrounded: false })).score, 0, '深蹲跳單腳跳（雙腳可見）應為 0');
+  assert.equal(runPlayer('squat_jump', makeJumpSeq(3, { singleLeg: true, hideGrounded: true })).score, 0, '深蹲跳單腳跳（遮擋貼地腳 vis=0.10）仍必為 0');
+  // Paired pre-takeoff grace: 0s occlusion vs 0.20s/0.45s occlusion during descending -> BOTH 1 (tracker not lost)!
+  assert.equal(runPlayer('squat_jump', makeJumpSeq(1)).score, 1, '深蹲跳無遮擋應得 1');
+  for (const mode of ['null', 'foot']) {
+    for (const dur of [0.20, 0.45]) {
+      const r = runPlayer('squat_jump', makeJumpSeq(1, { preOccMode: mode, preOccSecs: dur }));
+      assert.equal(r.pl.tracker.lost, false, `深蹲跳下蹲 ${dur}s (${mode}) 遮擋不應失鎖`);
+      assert.equal(r.score, 1, `深蹲跳下蹲 ${dur}s (${mode}) 遮擋應凍結保留進度，得 1`);
+    }
+    assert.equal(runPlayer('squat_jump', makeJumpSeq(1, { preOccMode: mode, preOccSecs: 0.85 })).score, 0, `深蹲跳下蹲 0.85s (${mode}) 超時應取消`);
+  }
+
+  // 3. 紮馬撐住（重現 Sol independent.mjs hold-foot 成對對照 + 遮擋暫停計秒）
+  const raisedHold = (hideRaised) => Array.from({ length: 160 }, (_, i) => {
+    let lm = standing({ bend: 46 });
+    lm[28].y -= 0.14; lm[30].y -= 0.14; lm[32].y -= 0.14;
+    if (hideRaised) lm = hidePts(lm, [28, 30, 32], 0.10);
+    return { t: (i + 1) / 30, lm };
+  });
+  assert.equal(runPlayer('squat_hold', raisedHold(false), { moveForWarmup: () => standing({ bend: 0 }) }).score, 0, '紮馬抬腳（可見）應為 0 秒');
+  assert.equal(runPlayer('squat_hold', raisedHold(true), { moveForWarmup: () => standing({ bend: 0 }) }).score, 0, '紮馬抬腳（遮擋抬起腳 vis=0.10）仍必為 0 秒');
+  // Valid squat_hold with 0.35s single-foot occlusion pauses without ending & credits 0s for occluded window
+  {
+    const frames = [];
+    let t = 0;
+    for (let i = 0; i < 75; i++) { t += 1 / 30; frames.push({ t, lm: standing({ bend: 46 }) }); } // 0.25 acq + ~2.25s hold
+    for (let i = 0; i < 11; i++) { t += 1 / 30; frames.push({ t, lm: hidePts(standing({ bend: 46 }), [28, 30, 32], 0.10) }); } // ~0.37s occ
+    for (let i = 0; i < 60; i++) { t += 1 / 30; frames.push({ t, lm: standing({ bend: 46 }) }); } // +2.0s hold
+    const r = runPlayer('squat_hold', frames, { moveForWarmup: () => standing({ bend: 0 }) });
+    assert.equal(r.pl.counter.ended, false, '紮馬 0.37s 單腳遮擋寬限內不停錶');
+    assert.ok(r.score >= 3.9 && r.score <= 4.35, `紮馬遮擋期間不可計秒（預期 ~4.2s，實得 ${r.score}）`);
+  }
+
+  // 4. 金雞獨立成對對照：靠小腿借力（可見 vs 遮擋）均為 0；合法姿勢 0.35s 單腳遮擋暫停不計秒不停錶
+  for (const hide of [false, true]) {
+    const seq = Array.from({ length: 120 }, (_, i) => {
+      let lm = balancePose(1, { side: 'l', closeToCalf: true });
+      if (hide) lm = hidePts(lm, [27, 29, 31], 0.10);
+      return { t: (i + 1) / 30, lm };
+    });
+    assert.equal(runPlayer('single_leg_balance', seq, { moveForWarmup: () => standing({ armsOut: true }) }).score, 0, `金雞獨立靠小腿 hide=${hide} 應為 0`);
+  }
+  {
+    const frames = [];
+    let t = 0;
+    for (let i = 0; i < 75; i++) { t += 1 / 30; frames.push({ t, lm: balancePose(1, { side: 'l' }) }); }
+    for (let i = 0; i < 11; i++) { t += 1 / 30; frames.push({ t, lm: hidePts(balancePose(1, { side: 'l' }), [28, 30, 32], 0.10) }); }
+    for (let i = 0; i < 60; i++) { t += 1 / 30; frames.push({ t, lm: balancePose(1, { side: 'l' }) }); }
+    const r = runPlayer('single_leg_balance', frames, { moveForWarmup: () => standing({ armsOut: true }) });
+    assert.equal(r.pl.counter.ended, false, '金雞獨立 0.37s 單腳遮擋不停錶');
+    assert.ok(r.score >= 3.9 && r.score <= 4.35, `金雞獨立遮擋不計秒（實得 ${r.score}）`);
+  }
+
+  // 5-10. 其餘 6 款計次動作（開合跳、提腿、交錯碰膝、風車、側弓步、出拳）：
+  //       (a) 反例＋遮擋仍為 0；(b) 合法動作短暫單點遮擋（0.20s <= 0.70s）凍結不取消仍滿分
+  const injectBriefOcc = (seq, indices, occFrames = 6) => {
+    let streak = 0;
+    return seq.map((fr) => {
+      if (fr.k >= 0.95) {
+        streak++;
+        if (streak <= occFrames) return { ...fr, lm: hidePts(fr.lm, indices, 0.10) };
+      } else {
+        streak = 0;
+      }
+      return fr;
+    });
+  };
+
+  // 5. 開合跳：貼地滑開（可見 vs 遮擋右腳）均為 0；合法 3 下＋0.20s 腳踝遮擋仍得 3
+  for (const hide of [false, true]) {
+    const slide = Array.from({ length: 100 }, (_, i) => {
+      const cy = i % 32;
+      const k = cy < 12 ? cy / 12 : cy < 18 ? 1 : Math.max(0, 1 - (cy - 18) / 12);
+      let lm = standing({ arm: 12 + 158 * k, spread: 8 + 42 * k, jumpY: 0 });
+      if (hide && k > 0.3) lm = hidePts(lm, [28, 30, 32], 0.10);
+      return { t: (i + 1) / 30, lm };
+    });
+    assert.equal(runPlayer('jack', slide).score, 0, `開合跳貼地滑開 hide=${hide} 應為 0`);
+  }
+  const jackValid = timeline('jack', [[0, 0.25], ...reps(3, 0.45, 0.45, 1, 0.20), [0, 0.25]]);
+  assert.equal(runPlayer('jack', jackValid).score, 3, '開合跳無遮擋應得 3');
+  assert.equal(runPlayer('jack', injectBriefOcc(jackValid, [28, 30, 32], 6)).score, 3, '開合跳 0.20s 單腳遮擋應凍結得 3');
+
+  // 6. 站立提腿：雙腳齊跳（可見 vs 遮擋右腳）均為 0；合法 4 下＋0.20s 遮擋仍得 4
+  for (const hide of [false, true]) {
+    const hop = Array.from({ length: 90 }, (_, i) => {
+      const k = Math.max(0, Math.sin((i / 30) * Math.PI * 2));
+      let lm = standing({ liftL: 0.9 * k, liftR: 0.9 * k, airL: 0.12 * k, airR: 0.12 * k });
+      if (hide && k > 0.2) lm = hidePts(lm, [28, 30, 32], 0.10);
+      return { t: (i + 1) / 30, lm };
+    });
+    assert.equal(runPlayer('knees', hop).score, 0, `站立提腿雙腳齊跳 hide=${hide} 應為 0`);
+  }
+  const kneesValid = timeline('kneeL', [[0, 0.25], ...altReps(2, 'kneeL', 'kneeR', 0.35, 0.35, 1), [0, 0.25]]);
+  assert.equal(runPlayer('knees', kneesValid).score, 4, '站立提腿無遮擋應得 4');
+  assert.equal(runPlayer('knees', injectBriefOcc(kneesValid, [28, 30, 32], 6)).score, 4, '站立提腿 0.20s 單腳遮擋應凍結得 4');
+
+  // 7. 企立交錯碰膝：同側碰（可見 vs 遮擋對側手踭）均為 0；合法 4 下＋0.20s 腳踝遮擋仍得 4
+  for (const hide of [false, true]) {
+    const same = Array.from({ length: 60 }, (_, i) => {
+      const k = i < 20 ? i / 20 : i < 30 ? 1 : Math.max(0, 1 - (i - 30) / 20);
+      let lm = crossCrunchPose(k, { side: 'l', sameSideCheat: true });
+      if (hide && k > 0.3) lm = hidePts(lm, [14], 0.10);
+      return { t: (i + 1) / 30, lm };
+    });
+    assert.equal(runPlayer('cross_crunch', same, { moveForWarmup: () => crossCrunchPose(0) }).score, 0, `交錯碰膝同側碰 hide=${hide} 應為 0`);
+  }
+  const ccValid = timeline('crossCrunchL', [[0, 0.25], ...altReps(2, 'crossCrunchL', 'crossCrunchR', 0.4, 0.4, 1), [0, 0.25]]);
+  assert.equal(runPlayer('cross_crunch', ccValid, { moveForWarmup: () => crossCrunchPose(0) }).score, 4, '交錯碰膝無遮擋應得 4');
+  assert.equal(runPlayer('cross_crunch', injectBriefOcc(ccValid, [28, 30, 32], 6), { moveForWarmup: () => crossCrunchPose(0) }).score, 4, '交錯碰膝 0.20s 腳踝遮擋應凍結得 4');
+
+  // 8. 企立風車觸腳：同側碰腳（可見 vs 遮擋手腕）均為 0；合法 4 下＋0.20s 腳踝遮擋仍得 4
+  for (const hide of [false, true]) {
+    const same = Array.from({ length: 60 }, (_, i) => {
+      const k = i < 20 ? i / 20 : i < 30 ? 1 : Math.max(0, 1 - (i - 30) / 20);
+      let lm = windmillPose(k, { side: 'l', sameSideCheat: true });
+      if (hide && k > 0.3) lm = hidePts(lm, [15], 0.10);
+      return { t: (i + 1) / 30, lm };
+    });
+    assert.equal(runPlayer('windmill', same, { moveForWarmup: () => windmillPose(0) }).score, 0, `風車同側碰腳 hide=${hide} 應為 0`);
+  }
+  const wmValid = timeline('windmillL', [[0, 0.25], ...altReps(2, 'windmillL', 'windmillR', 0.4, 0.4, 1), [0, 0.25]]);
+  assert.equal(runPlayer('windmill', wmValid, { moveForWarmup: () => windmillPose(0) }).score, 4, '風車無遮擋應得 4');
+  assert.equal(runPlayer('windmill', injectBriefOcc(wmValid, [28, 30, 32], 6), { moveForWarmup: () => windmillPose(0) }).score, 4, '風車 0.20s 腳踝遮擋應凍結得 4');
+
+  // 9. 側弓步：滑腳（可見 vs 遮擋滑動腳）均為 0；合法 4 下＋0.20s 腳踝遮擋仍得 4
+  for (const hide of [false, true]) {
+    const slide = Array.from({ length: 60 }, (_, i) => {
+      const k = i < 20 ? i / 20 : i < 30 ? 1 : Math.max(0, 1 - (i - 30) / 20);
+      let lm = sideLungePose(k, { side: 'l', slideCheat: true });
+      if (hide && k > 0.2) lm = hidePts(lm, [27, 29, 31], 0.10);
+      return { t: (i + 1) / 30, lm };
+    });
+    assert.equal(runPlayer('side_lunge', slide, { moveForWarmup: () => sideLungePose(0) }).score, 0, `側弓步滑腳 hide=${hide} 應為 0`);
+  }
+  const slValid = timeline('sideLungeL', [[0, 0.25], ...altReps(2, 'sideLungeL', 'sideLungeR', 0.4, 0.4, 1), [0, 0.25]]);
+  assert.equal(runPlayer('side_lunge', slValid, { moveForWarmup: () => sideLungePose(0) }).score, 4, '側弓步無遮擋應得 4');
+  assert.equal(runPlayer('side_lunge', injectBriefOcc(slValid, [28, 30, 32], 6), { moveForWarmup: () => sideLungePose(0) }).score, 4, '側弓步 0.20s 腳踝遮擋應凍結得 4');
+
+  // 10. 對角出拳：雙手齊揮（可見 vs 遮擋護手）均為 0；合法 4 下＋0.20s 手腕遮擋仍得 4
+  for (const hide of [false, true]) {
+    const both = Array.from({ length: 60 }, (_, i) => {
+      const k = i < 18 ? i / 18 : i < 28 ? 1 : Math.max(0, 1 - (i - 28) / 18);
+      let lm = crossPunchPose(k, { side: 'l', bothCheat: true });
+      if (hide && k > 0.2) lm = hidePts(lm, [14, 16], 0.10);
+      return { t: (i + 1) / 30, lm };
+    });
+    assert.equal(runPlayer('cross_punch', both, { moveForWarmup: () => crossPunchPose(0) }).score, 0, `對角出拳雙揮 hide=${hide} 應為 0`);
+  }
+  const cpValid = timeline('crossPunchL', [[0, 0.25], ...altReps(2, 'crossPunchL', 'crossPunchR', 0.4, 0.4, 1), [0, 0.25]]);
+  assert.equal(runPlayer('cross_punch', cpValid, { moveForWarmup: () => crossPunchPose(0) }).score, 4, '對角出拳無遮擋應得 4');
+  assert.equal(runPlayer('cross_punch', injectBriefOcc(cpValid, [16], 6), { moveForWarmup: () => crossPunchPose(0) }).score, 4, '對角出拳 0.20s 護手遮擋應凍結得 4');
 });

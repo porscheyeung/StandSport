@@ -251,7 +251,12 @@ export function squatJumpPose(k, { singleLeg = false, outTop = false, ...o } = {
   }
   const u = Math.min(1, k - 2);
   const jumpY = (1 - u) * 0.11;
-  return standing({ bend: u > 0.4 && u < 0.75 ? 15 : 0, jumpY, ...o });
+  return standing({
+    bend: u > 0.4 && u < 0.75 ? 15 : 0,
+    jumpY: singleLeg ? 0 : jumpY,
+    airL: singleLeg ? jumpY * 1.2 : 0,
+    ...o,
+  });
 }
 
 export const MOVES = {
