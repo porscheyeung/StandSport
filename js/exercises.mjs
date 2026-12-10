@@ -145,7 +145,7 @@ export const EXERCISES = {
       const sKnee = front * sFront + (1 - front) * sSide;
       const sDrop = Math.max(0, drop) / th.hipDrop;
       const p = Math.min(sDrop, sKnee / g.kneeLeniency);
-      const rest = k2 >= g.restKnee && drop <= Math.min(g.restDrop, 0.5 * th.hipDrop) && upright(c, 32);
+      const rest = k2 >= g.restKnee && drop <= Math.min(g.restDrop, Math.max(0.06, 0.70 * th.hipDrop)) && upright(c, 32);
       const ln = leanAngle(c);
       const fault = !rest && ln > g.leanMax ? '唔好彎腰，要屈膝蹲低、挺直上身' : null;
       const sizeMsg = standingSize(f);
@@ -308,7 +308,8 @@ export const EXERCISES = {
         return 1 - ext[i] / ref;
       });
       const airs = [0, 1].map((i) => estimateFootAir(lf, base, i));
-      const bothUp = airs[0] >= th.air && airs[1] >= th.air;
+      const bothAirMin = Math.max(th.air, 0.045);
+      const bothUp = airs[0] >= bothAirMin && airs[1] >= bothAirMin;
 
       let fault = null;
       if (bothUp) fault = '唔好雙腳一齊跳，要單腳輪流提腿';
@@ -399,13 +400,14 @@ export const EXERCISES = {
         const d3 = f.w && t3 ? dist3(f.w[oppSide.elbow], f.w[kSide.knee]) / t3 : null;
         const dSame3 = f.w && t3 ? dist3(f.w[kSide.elbow], f.w[kSide.knee]) / t3 : null;
 
-        let elbowCrossed, elbowBack;
+        let elbowCrossed, elbowBack, elbowShiftNorm = 0;
         if (C && t3 && w3 > 0.25) {
           // Coronal 3D coordinates are invariant to yaw (lShoulder is always > rShoulder in C)
           const ownSignC = i === 0 ? -1 : 1; // oppSide is right (-1) when i=0, left (+1) when i=1
           const oppRefC = base.elbowC?.[1 - i] ?? C[oppSide.shoulder].x;
           const shiftC = ((oppRefC - C[oppSide.elbow].x) * ownSignC) / t3;
           const fromMidC = ((C[oppSide.elbow].x - cMidX) * ownSignC) / t3;
+          elbowShiftNorm = shiftC;
           elbowCrossed = shiftC >= g.elbowShiftMin && fromMidC <= g.midlineBand;
           elbowBack = fromMidC >= g.midlineBand * 1.1;
         } else {
@@ -413,6 +415,7 @@ export const EXERCISES = {
           const oppElbowRefX = base.elbowX?.[1 - i] ?? P[oppSide.shoulder].x;
           const towardMidShift = ((oppElbowRefX - eOpp.x) * ownSign) / t2;
           const distFromMidSigned = ((eOpp.x - midX) * ownSign) / t2;
+          elbowShiftNorm = towardMidShift;
           elbowCrossed = towardMidShift >= g.elbowShiftMin && distFromMidSigned <= g.midlineBand;
           elbowBack = distFromMidSigned >= g.midlineBand * 1.15;
         }
@@ -431,9 +434,15 @@ export const EXERCISES = {
         const sameSideHit = d3 != null && dSame3 != null
           ? (dSame3 < d3 * 0.85 && dSame3 <= th.dist3 * 1.1)
           : (dSame2 < d2 * 0.85 && dSame2 <= th.dist2 * 1.1);
-        if (lifts[i] >= th.lift * 0.8 && sameSideHit) {
+        const kneeOnlyLiftMin = Math.max(th.lift * 1.15, 0.62);
+        if (lifts[i] >= Math.max(th.lift, 0.45) && sameSideHit) {
           fault = '要用對邊手踭靠近膝頭，唔好同邊相碰';
-        } else if (lifts[i] >= th.lift && !elbowCrossed && (d3 != null ? d3 > th.dist3 * 1.15 : d2 > th.dist2 * 1.2)) {
+        } else if (
+          lifts[i] >= kneeOnlyLiftMin
+          && !elbowCrossed
+          && elbowShiftNorm < g.elbowShiftMin * 0.55
+          && (d3 != null ? d3 > th.dist3 * 1.15 : d2 > th.dist2 * 1.2)
+        ) {
           fault = '唔好只抬膝，對邊手踭要轉身靠近';
         }
 
@@ -789,9 +798,10 @@ export const EXERCISES = {
       }
       const feetLifted = estimateFootAir(lf, base, 0) > g.maxFootAir || estimateFootAir(lf, base, 1) > g.maxFootAir;
 
+      const dblKneeLim = Math.min(th.activeKnee + 8, th.straightKnee - 2);
       let fault = null;
       if (feetSlid || feetLifted) fault = '雙腳踩穩原位，唔好滑腳或移腳';
-      else if (kL < th.activeKnee + 10 && kR < th.activeKnee + 10) fault = '另一隻腳要保持伸直，唔好雙膝一齊屈';
+      else if (kL < dblKneeLim && kR < dblKneeLim) fault = '另一隻腳要保持伸直，唔好雙膝一齊屈';
 
       // Coronal 3D hip shift relative to ankle midpoint along hipLat (100% yaw-invariant)
       const cHipShift = C && stanceW3 && stanceW3 > 0.15
@@ -889,7 +899,8 @@ export const EXERCISES = {
         }
       }
 
-      const bothExtended = eL >= th.elbow * 0.92 && eR >= th.elbow * 0.92;
+      const bothExtLim = Math.max(th.elbow * 0.95, g.guardElbowMax);
+      const bothExtended = eL >= bothExtLim && eR >= bothExtLim;
       let fault = null;
       if (bothExtended) fault = '唔好雙手一齊揮，另一隻手要放胸前護手';
       else if (ln > g.leanMax) fault = '上身保持企直';
