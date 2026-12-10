@@ -74,12 +74,12 @@ const SCENARIOS = {
   },
   squat_hold: {
     setup: { players: 1, ex: 'squat_hold', holdMode: 'endurance' },
-    seq: solo([['sq_stand', 0, 12], ['sq_bottom', 0, 8.0], ['sq_stand', 0, 10], ['sq_bottom', 0, 8.0], ['sq_stand', 0, 10], ['sq_bottom', 0, 8.0], ['sq_stand', 0, 35]]),
+    seq: solo([['sq_stand', 0, 8.0], ['sq_bottom', 0, 5.5], ['sq_stand', 0, 8.0], ['sq_bottom', 0, 5.5], ['sq_stand', 0, 8.0], ['sq_bottom', 0, 5.5], ['sq_stand', 0, 35]]),
     hold: true,
   },
   single_leg_balance: {
     setup: { players: 1, ex: 'single_leg_balance', holdMode: 'endurance' },
-    seq: solo([['sq_stand', 0, 12], ['knee_high', 0, 8.0], ['sq_stand', 0, 10], ['knee_high', 0, 8.0], ['sq_stand', 0, 10], ['knee_high', 0, 8.0], ['sq_stand', 0, 35]]),
+    seq: solo([['sq_stand', 0, 8.0], ['knee_high', 0, 5.5], ['sq_stand', 0, 8.0], ['knee_high', 0, 5.5], ['sq_stand', 0, 8.0], ['knee_high', 0, 5.5], ['sq_stand', 0, 35]]),
     hold: true,
   },
 };

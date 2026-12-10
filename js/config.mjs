@@ -92,6 +92,7 @@ export const CONFIG = {
   faultRatio: 0.40,
   holdAcquire: 0.25,
   holdMaxDt: 0.55,
+  holdSlowMaxDt: 1.25,
   holdStallTimeout: 2.50,
   holdStallMaxAccum: 4.00,
   holdGraceOcclusion: 0.70,

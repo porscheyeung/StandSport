@@ -971,6 +971,15 @@ test('v1.1 建議優化：低幀率（6/8/10fps）深蹲跳準確計數；耐力
     assert.equal(rFrz.pl.counter.ended, true, `${ex} 超過 holdStallTimeout (2.50s) 真正停格應結算`);
     assert.ok(rFrz.pl.counter.endReason?.includes('影像停止更新'), `${ex} 應註明影像停止更新`);
     assert.ok(rFrz.score <= 2.1, `${ex} 停格空檔 3.0s 必須計為 0 秒，實得 ${rFrz.score}`);
+
+    // Steady slow loaded CPU (~1.25 fps, dt=0.80s) still acquires and credits verified frames cleanly, while 3.0s freeze still ends
+    const slowCpu = [];
+    th = 0;
+    for (let i = 0; i < 4; i++) { th += 0.80; slowCpu.push({ t: th, lm: warmFn() }); } // waiting frames establish steady 0.80s cadence
+    for (let i = 0; i < 8; i++) { th += 0.80; slowCpu.push({ t: th, lm: goodFn() }); } // acquire + ~4.8s hold
+    const rSlowCpu = runPlayer(ex, slowCpu, { level: 'easy', moveForWarmup: warmFn });
+    assert.equal(rSlowCpu.pl.counter.ended, false, `${ex} 穩定慢機 1.25fps 不應誤判停格或卡在待就位`);
+    assert.ok(rSlowCpu.score >= 4.0 && rSlowCpu.score <= 5.8, `${ex} 穩定慢機 1.25fps 應準確累加有效秒數，實得 ${rSlowCpu.score}`);
   }
 });
 

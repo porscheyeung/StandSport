@@ -448,11 +448,24 @@ export function createHoldCounter({ cfg = CONFIG } = {}) {
     badSince: null,
     badFrames: 0,
     stallAccum: 0,
+    dtHist: [],
     endReason: null,
     breaks: 0,
     lost: false,
   });
   let s = init();
+
+  const medianDt = () => {
+    if (s.dtHist.length < 3) return 0;
+    const sorted = [...s.dtHist].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  };
+  // Normal devices (>=2.2 fps) keep strict holdMaxDt (0.55s); steady slow CPUs (0.8-2.2 fps) adapt up to holdSlowMaxDt (1.25s).
+  const effMaxDt = () => {
+    const med = medianDt();
+    if (med < 0.45) return cfg.holdMaxDt;
+    return Math.min(cfg.holdSlowMaxDt ?? 1.25, Math.max(cfg.holdMaxDt, med * 1.45));
+  };
 
   const endSegment = (reason, t, ev) => {
     if (s.state === 'ended') return;
@@ -496,9 +509,18 @@ export function createHoldCounter({ cfg = CONFIG } = {}) {
       const ev = [];
       if (s.state === 'ended') return ev;
 
-      // Inference lag / video stall > holdMaxDt: NEVER credit the unverified gap.
+      // Record steady frame intervals (ignore sudden multi-second stalls so they never inflate effMaxDt)
+      if (dtSinceLast > 0 && dtSinceLast <= (cfg.holdSlowMaxDt ?? 1.25)) {
+        if (s.state !== 'holding' || dtSinceLast <= effMaxDt() * 1.15) {
+          s.dtHist.push(dtSinceLast);
+          if (s.dtHist.length > 9) s.dtHist.shift();
+        }
+      }
+      const maxDt = effMaxDt();
+
+      // Inference lag / video stall > maxDt: NEVER credit the unverified gap.
       // Recoverable stalls (<= holdStallTimeout) pause timing; sustained freezes terminate cleanly.
-      if (dtSinceLast > cfg.holdMaxDt) {
+      if (dtSinceLast > maxDt) {
         s.lastValidT = null;
         if (s.state === 'acquiring') {
           s.state = 'waiting';
@@ -522,7 +544,7 @@ export function createHoldCounter({ cfg = CONFIG } = {}) {
         s.occSince = null;
         s.badSince = null;
         s.badFrames = 0;
-        if (dtSinceLast <= cfg.holdMaxDt) s.stallAccum = 0;
+        if (dtSinceLast <= maxDt) s.stallAccum = 0;
         if (s.lost) { s.lost = false; ev.push({ type: 'back', t }); }
 
         if (s.state === 'waiting') {
@@ -539,7 +561,7 @@ export function createHoldCounter({ cfg = CONFIG } = {}) {
         } else if (s.state === 'holding') {
           if (s.lastValidT !== null) {
             const dt = t - s.lastValidT;
-            if (dt > 0 && dt <= cfg.holdMaxDt) {
+            if (dt > 0 && dt <= maxDt) {
               s.total += dt;
               s.cur += dt;
             }
