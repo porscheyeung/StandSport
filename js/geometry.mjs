@@ -432,6 +432,10 @@ export function personBox(lms, minVis = 0.25) {
     const shPts = [LM.lShoulder, LM.rShoulder].map((i) => lms[i]).filter((p) => p && visOf(p) >= minVis && Number.isFinite(p.x));
     const hipPts = [LM.lHip, LM.rHip].map((i) => lms[i]).filter((p) => p && visOf(p) >= minVis && Number.isFinite(p.x));
     let torsoLen = 0;
+    let shSpan = 0;
+    if (shPts.length === 2) {
+      shSpan = Math.hypot(shPts[0].x - shPts[1].x, shPts[0].y - shPts[1].y);
+    }
     if (shPts.length && hipPts.length) {
       const sx = shPts.reduce((a, p) => a + p.x, 0) / shPts.length;
       const sy = shPts.reduce((a, p) => a + p.y, 0) / shPts.length;
@@ -439,7 +443,7 @@ export function personBox(lms, minVis = 0.25) {
       const hy = hipPts.reduce((a, p) => a + p.y, 0) / hipPts.length;
       torsoLen = Math.hypot(sx - hx, sy - hy);
     }
-    torsoSize = Math.max(torsoLen, torsoW, torsoH, 0.05);
+    torsoSize = torsoLen > 0 ? Math.max(torsoLen, shSpan, 0.05) : Math.max(torsoW, torsoH, 0.05);
   } else {
     torsoCx = (x0 + x1) / 2;
     torsoCy = (y0 + y1) / 2;
