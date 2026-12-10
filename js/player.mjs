@@ -162,6 +162,7 @@ export function createPlayer({ exercise, level = 'standard', zone = [0, 1], cfg 
       base.balanceSupportX = null;
       base.holdFeetX = null;
       base.footLiftFrames = 0;
+      base.footMissingFrames = 0;
       base.prevHipY = null;
       needsRecal = false;
       recalSince = null;

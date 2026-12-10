@@ -156,7 +156,18 @@ export function createCompoundJumpCounter({ cfg = CONFIG, th = THRESHOLDS.squat_
     faultMsg: null,
   });
   let st = initState();
-  const s = { reps: 0, attempts: 0, lostSince: null, lost: false, lastT: null, lastValidPoseT: null };
+  const s = { reps: 0, attempts: 0, lostSince: null, lost: false, lastT: null, lastValidPoseT: null, dtHist: [] };
+
+  const medianDt = () => {
+    if (s.dtHist.length < 4) return 0;
+    const sorted = [...s.dtHist].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  };
+  const effMaxGap = () => {
+    const med = medianDt();
+    if (med < 0.095) return th.maxFrameGap;
+    return Math.min(0.28, Math.max(th.maxFrameGap, med * 1.65));
+  };
 
   const resetCycle = (toState = 'idle') => {
     st = { ...initState(), state: toState };
@@ -169,7 +180,7 @@ export function createCompoundJumpCounter({ cfg = CONFIG, th = THRESHOLDS.squat_
     get lost() { return s.lost; },
     reset() {
       resetCycle('idle');
-      Object.assign(s, { reps: 0, attempts: 0, lostSince: null, lost: false, lastT: null, lastValidPoseT: null });
+      Object.assign(s, { reps: 0, attempts: 0, lostSince: null, lost: false, lastT: null, lastValidPoseT: null, dtHist: [] });
     },
     interrupt() {
       resetCycle('idle');
@@ -177,6 +188,7 @@ export function createCompoundJumpCounter({ cfg = CONFIG, th = THRESHOLDS.squat_
       s.lost = false;
       s.lastT = null;
       s.lastValidPoseT = null;
+      s.dtHist = [];
     },
     update(m, t) {
       if (s.lastT !== null && t <= s.lastT) return [];
@@ -184,9 +196,10 @@ export function createCompoundJumpCounter({ cfg = CONFIG, th = THRESHOLDS.squat_
       s.lastT = t;
       const ev = [];
 
+      const maxGap = effMaxGap();
       if (!m || !m.ok || !m.phaseSignals) {
         if (s.lostSince === null) s.lostSince = t;
-        if (!['idle', 'rest'].includes(st.state) && s.lastValidPoseT !== null && t - s.lastValidPoseT > th.maxFrameGap) {
+        if (!['idle', 'rest'].includes(st.state) && s.lastValidPoseT !== null && t - s.lastValidPoseT > maxGap) {
           resetCycle('idle');
           ev.push({ type: 'fault', t, msg: '起跳期間失去追蹤，請企穩再做' });
         }
@@ -202,8 +215,15 @@ export function createCompoundJumpCounter({ cfg = CONFIG, th = THRESHOLDS.squat_
       s.lostSince = null;
       if (s.lost) { s.lost = false; ev.push({ type: 'back', t }); }
 
+      // Track baseline steady frame interval (only while idle/rest or within maxGap so sudden stalls never inflate it)
+      if (dt > 0 && dt <= 0.25 && (['idle', 'rest'].includes(st.state) || dt <= maxGap)) {
+        s.dtHist.push(dt);
+        if (s.dtHist.length > 9) s.dtHist.shift();
+      }
+      const activeMaxGap = effMaxGap();
+
       // Cancel incomplete jump if frame gap or missing-pose gap exceeds maxFrameGap during active jump
-      if ((dt > th.maxFrameGap || validGap > th.maxFrameGap) && !['idle', 'rest'].includes(st.state)) {
+      if ((dt > activeMaxGap || validGap > activeMaxGap) && !['idle', 'rest'].includes(st.state)) {
         resetCycle('idle');
         ev.push({ type: 'fault', t, msg: '畫面跳格或追蹤中斷，請企穩再做' });
         return ev;
@@ -296,7 +316,8 @@ export function createCompoundJumpCounter({ cfg = CONFIG, th = THRESHOLDS.squat_
             }
           } else if (sig.grounded) {
             const airDur = t - st.airStartT;
-            if (st.airFrames >= th.minAirFrames && airDur >= th.minAirDuration) {
+            const minAirF = medianDt() >= 0.095 ? 1 : th.minAirFrames;
+            if (st.airFrames >= minAirF && airDur >= th.minAirDuration) {
               st.state = 'landing';
               st.phaseT = t;
               st.settleStartT = sig.settled ? t : 0;

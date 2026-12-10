@@ -146,11 +146,13 @@ export function footAir(f, base, sideIdx) {
   return Math.min(...lifts);
 }
 
-export function footAnkleLift(f, base, sideIdx) {
+// Returns normalized upward ankle lift (>= 0) when directly observed (not imputed),
+// or null when ankle data is occluded / unreliable so callers never confuse occlusion with grounded (0).
+export function footAnkleLift(f, base, sideIdx, minVis = 0.32) {
   const s = SIDE_LIST[sideIdx];
   const ref = base.feet?.[sideIdx]?.ankle;
   const leg = base.leg;
-  if (!ref || !leg || !seen(f, s.ankle, 0.42)) return 0;
+  if (!ref || !leg || f.p[s.ankle]?.imputed || !seen(f, s.ankle, minVis)) return null;
   return Math.max(0, (ref.y - f.p[s.ankle].y) / leg);
 }
 

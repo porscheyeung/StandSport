@@ -65,6 +65,7 @@ export function makeFrame(lm, world = null, aspect = 1) {
         y: okNum ? q.y : 0,
         v: okNum ? visOf(q) : 0,
         in: okNum && q.x > -0.03 && q.x < 1.03 && q.y > -0.03 && q.y < 1.03,
+        imputed: !!q?.imputed,
       };
     }),
     w: world ? world.map((q) => ({ x: q.x, y: q.y, z: q.z ?? 0 })) : null,
@@ -210,6 +211,7 @@ export function createSmoother(opts = CONFIG.filter) {
         y: f2[i][1](q.y, t),
         z: q.z ?? 0,
         visibility: visOf(q),
+        imputed: !!q.imputed,
       }));
       const w = world
         ? world.map((q, i) => ({ x: f3[i][0](q.x, t), y: f3[i][1](q.y, t), z: f3[i][2](q.z ?? 0, t) }))
