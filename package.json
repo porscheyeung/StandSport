@@ -1,6 +1,6 @@
 {
   "name": "stand-sport",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "站立運動（StandSport）：用電腦前置鏡頭自動計算 10 款全企立運動、支援雙人對戰的體育堂網頁遊戲",
   "type": "module",

@@ -21,7 +21,7 @@ const DEFAULT_SETUP = {
   players: 1, ex: 'squat', category: 'all',
   repMode: 'timed', holdMode: 'endurance',
   timed: 60, target: 20, holdLimit: 20,
-  level: 'standard', names: ['', ''],
+  level: 'easy', names: ['', ''],
 };
 const settings = storage.read('settings', DEFAULT_SETTINGS);
 const setup = storage.read('setup', DEFAULT_SETUP);
@@ -32,7 +32,18 @@ const LIMITS = { timed: [30, 60, 90], target: [10, 20, 30], countdown_hold: [10,
 const DEFAULT_NAMES = ['左方（藍）', '右方（橙）'];
 const COLORS = ['#38bdf8', '#fb923c'];
 const SOLO_COLOR = '#b8ff2c';
-const LOST_MSG = '鎖定嘅人走咗：返回原位，或點擊畫面上嘅人重新鎖定';
+const LOST_MSG = '鎖定嘅人走咗：返回原位會自動重鎖，或點擊畫面上嘅人重新鎖定';
+const TRACK_STATE_LABELS = {
+  locked: '鎖定',
+  grace: '遮擋寬限',
+  relocking: '重鎖中',
+  lost: '已失鎖',
+  unlocked: '搜尋中',
+};
+const JOINT_NAMES = {
+  0: '頭', 11: '左膊', 12: '右膊', 13: '左踭', 14: '右踭', 15: '左手', 16: '右手',
+  23: '左髖', 24: '右髖', 25: '左膝', 26: '右膝', 27: '左踝', 28: '右踝',
+};
 
 let screenPhase = 'home'; // home | message | play | result
 let session = null;
@@ -640,6 +651,8 @@ function handlePlayFeedback(results, t) {
         toast(i, res.lost ? LOST_MSG : (res.m && !res.m.ok ? res.m.hint : (dark ? '光線可能不足' : '睇唔到你，請返回畫面')), 'warn', 0);
       } else if (ev.type === 'back') {
         clearSticky(i); toast(i, '返嚟喇！', 'ok', 1000);
+      } else if (ev.type === 'autoRelocked') {
+        clearSticky(i); toast(i, '已自動重新鎖定，請企直半秒校準', 'ok', 1400);
       } else if (ev.type === 'recalibrated') {
         clearSticky(i); toast(i, '已重新校準，可以繼續', 'ok', 1100);
       } else if (ev.type === 'holdStart') {
@@ -652,6 +665,11 @@ function handlePlayFeedback(results, t) {
     else if (!res.lost && u.sticky === LOST_MSG) clearSticky(i);
     if (p.needsRecal && !res.lost) {
       toast(i, '請企直半秒完成重新校準', 'warn', 0);
+    } else if (!res.lost && res.delayedHint && !u.sticky) {
+      toast(i, res.delayedHint, 'warn', 1400);
+    } else if (res.m?.ok && res.m.turnHint && !u.sticky && t - u.lastTip > 1.6) {
+      u.lastTip = t;
+      toast(i, res.m.turnHint, 'warn', 1500);
     } else if (res.m?.ok && res.m.tip && !u.sticky && t - u.lastTip > 2.4 && !u.toast.textContent) {
       u.lastTip = t;
       toast(i, res.m.tip, 'warn', 1300);
@@ -863,7 +881,7 @@ function draw(poses, results) {
   const anyLost = results.some((r) => r.lost);
 
   poses.forEach((p, idx) => {
-    if (results.some((r) => r.index === idx)) return;
+    if (results.some((r) => r.index === idx || r.absorbed?.includes(idx))) return;
     const [x, y, w, h] = boxRect(personBox(p.lm));
     ctx.save();
     ctx.strokeStyle = 'rgba(255,255,255,0.48)';
@@ -877,8 +895,17 @@ function draw(poses, results) {
   });
 
   results.forEach((r, i) => {
-    if (!r.lm) return;
     const col = session.players.length === 1 ? SOLO_COLOR : COLORS[i];
+    const trackLabel = TRACK_STATE_LABELS[r.trackState] || '鎖定';
+    if (!r.lm) {
+      if (settings.debug) {
+        const lb = session.players[i].tracker.lockBox;
+        const bx = lb ? g.ox + lb.cx * g.w : (session.players.length === 1 ? g.rect.width * 0.5 : g.rect.width * (i ? 0.25 : 0.75));
+        const by = lb ? g.oy + lb.cy * g.h : g.rect.height * 0.45;
+        drawLabel(`追蹤：${trackLabel}｜狀態 ${session.players[i].counter.state}`, bx + 80, by, 'rgba(11,15,23,0.85)', '#fbbf24', 13, g.rect.width);
+      }
+      return;
+    }
     const good = r.m?.ok;
     const [x, y, w, h] = boxRect(personBox(r.lm));
     ctx.save();
@@ -887,18 +914,19 @@ function draw(poses, results) {
     ctx.strokeStyle = col;
     ctx.globalAlpha = 0.9;
     for (const [a, b] of BONES) {
-      if ((r.lm[a].visibility ?? 1) < 0.3 || (r.lm[b].visibility ?? 1) < 0.3) continue;
+      if ((r.lm[a].visibility ?? 1) < 0.28 || (r.lm[b].visibility ?? 1) < 0.28) continue;
       ctx.beginPath();
       ctx.moveTo(...P(r.lm[a]));
       ctx.lineTo(...P(r.lm[b]));
       ctx.stroke();
     }
-    ctx.fillStyle = '#fff';
     for (const j of JOINTS) {
-      if ((r.lm[j].visibility ?? 1) < 0.3) continue;
+      const v = r.lm[j].visibility ?? 1;
+      if (!settings.debug && v < 0.28) continue;
       const [jx, jy] = P(r.lm[j]);
+      ctx.fillStyle = !settings.debug ? '#fff' : (v >= 0.5 ? '#34d399' : v >= 0.32 ? '#fbbf24' : '#f87171');
       ctx.beginPath();
-      ctx.arc(jx, jy, 4.5, 0, Math.PI * 2);
+      ctx.arc(jx, jy, settings.debug && v < 0.32 ? 5.5 : 4.5, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.globalAlpha = 1;
@@ -911,20 +939,26 @@ function draw(poses, results) {
     const lblText = g.rect.width < 420 ? playerName(i) : `已鎖定・${playerName(i)}`;
     drawLabel(lblText, x + w, y, good ? col : '#fbbf24', '#09110a', g.rect.width < 420 ? 12 : 14, g.rect.width);
 
-    if (settings.debug && r.m?.dbg) {
+    if (settings.debug) {
+      const weakNames = (r.rawWeak || []).filter((j) => JOINT_NAMES[j]).map((j) => JOINT_NAMES[j]);
+      const missStr = (r.m?.missing?.length ? r.m.missing.join('、') : weakNames.slice(0, 4).join('、')) || '無';
+      const visPct = (a, b) => Math.round(Math.max(r.lm[a]?.visibility ?? 0, r.lm[b]?.visibility ?? 0) * 100);
+      const visLine = `可見 膊${visPct(11, 12)} 髖${visPct(23, 24)} 膝${visPct(25, 26)} 踝${visPct(27, 28)}`;
       const lines = [
-        ...Object.entries(r.m.dbg).map(([k, v]) => `${k} ${Number(v).toFixed(0)}`),
-        `狀態 ${session.players[i].counter.state}`,
+        `追蹤 ${trackLabel}｜狀態 ${session.players[i].counter.state}`,
+        `缺失 ${missStr}`,
+        visLine,
+        ...(r.m?.dbg ? Object.entries(r.m.dbg).map(([k, v]) => `${k} ${Number(v).toFixed(0)}`) : []),
         `推論 ${camera.detectMs.toFixed(0)}ms`,
       ];
       ctx.save();
       ctx.scale(-1, 1);
-      ctx.font = '700 14px system-ui';
+      ctx.font = '700 13px system-ui';
       ctx.fillStyle = '#fff';
       ctx.strokeStyle = '#000';
       ctx.lineWidth = 3;
       lines.forEach((l, k) => {
-        const lx = -(x + w), ly = y + h + 18 + k * 18;
+        const lx = -(x + w), ly = Math.min(g.rect.height - 10, y + h + 18 + k * 17);
         ctx.strokeText(l, lx, ly);
         ctx.fillText(l, lx, ly);
       });
@@ -1052,7 +1086,9 @@ if (SIM) {
     get states() { return session ? session.players.map((p) => p.counter.state) : []; },
     get ready() { return session ? session.players.map((p) => p.isReady) : []; },
     get tracked() { return session ? session.players.map((p) => p.last.index) : []; },
+    get trackStates() { return session ? session.players.map((p) => p.last.trackState) : []; },
     get lost() { return session ? session.players.map((p) => p.tracker.lost) : []; },
+    get turnHints() { return session ? session.players.map((p) => p.last.m?.turnHint ?? null) : []; },
     get elapsed() { return session?.elapsed ?? 0; },
     get board() { return board; },
   };
