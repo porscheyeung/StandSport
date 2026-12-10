@@ -87,8 +87,28 @@ const camera = createCameraController(video);
 const guidePlayer = createGuidePlayer($('guideAnim'));
 const ui = [0, 1].map((i) => ({
   pp: $(`pp${i}`), meter: $(`meter${i}`), ready: $(`ready${i}`), toast: $(`toast${i}`), debug: $(`debug${i}`),
-  toastTimer: 0, sticky: '', lastTip: 0, readyBeeped: false,
+  toastTimer: 0, sticky: '', lastTip: 0, readyBeeped: false, debugExpanded: false,
 }));
+let lastOverlayLayout = { labels: [], playerBoxes: [], bystanderBoxes: [] };
+
+function syncDebugBodyClasses() {
+  const on = !!(settings.debug && session);
+  document.body.classList.toggle('debug-on', on);
+  document.body.classList.toggle('debug-expanded', on && ui.some((u, idx) => idx < (session?.players.length ?? 0) && u.debugExpanded));
+}
+
+ui.forEach((u) => {
+  u.debug.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.dbg-toggle');
+    if (!btn) return;
+    ev.stopPropagation();
+    u.debugExpanded = !u.debugExpanded;
+    u.debug.classList.toggle('expanded', u.debugExpanded);
+    btn.setAttribute('aria-expanded', String(u.debugExpanded));
+    btn.textContent = u.debugExpanded ? '收合' : '展開';
+    syncDebugBodyClasses();
+  });
+});
 
 const later = (fn, ms) => { const id = setTimeout(fn, ms); timers.push(id); return id; };
 const clearTimers = () => { timers.forEach(clearTimeout); timers = []; };
@@ -411,7 +431,8 @@ dlgSettings.addEventListener('close', () => {
   settings.model = f.model.value;
   settings.sound = f.sound.checked;
   settings.debug = f.debug.checked;
-  if (!settings.debug) ui.forEach((u) => u.debug.classList.add('hidden'));
+  if (!settings.debug) ui.forEach((u) => { u.debug.classList.add('hidden'); u.debugExpanded = false; u.debug.classList.remove('expanded'); });
+  syncDebugBodyClasses();
   if (!$('cameraField').classList.contains('hidden')) settings.camera = f.camera.value;
   storage.write('settings', settings);
 });
@@ -534,6 +555,8 @@ function startNewSession() {
     u.toast.textContent = '';
     u.debug.innerHTML = '';
     u.debug.classList.add('hidden');
+    u.debug.classList.remove('expanded');
+    u.debugExpanded = false;
     u.ready.classList.remove('hidden', 'done');
     u.pp.classList.remove('lead');
     u.readyBeeped = false;
@@ -546,6 +569,7 @@ function startNewSession() {
   $('finishBtn').classList.add('hidden');
   $('gameHint').textContent = `預備：${e.readyText}，保持 ${CONFIG.readySeconds} 秒。追蹤錯人可點擊畫面重鎖。`;
   updateOrientHint();
+  syncDebugBodyClasses();
   showScreen('game');
   updateHud();
 }
@@ -878,13 +902,87 @@ $('overlay').addEventListener('click', (ev) => {
 const BONES = [[11, 12], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28], [11, 13], [13, 15], [12, 14], [14, 16]];
 const JOINTS = [0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
 
-function drawLabel(text, xRight, yTop, bg, fg, size = 16, stageW = 1000) {
+function overlapArea(a, b) {
+  const ix = Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0));
+  const iy = Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
+  return ix * iy;
+}
+
+function getHudObstaclesCanvas(g) {
+  const out = [];
+  const stageW = g.rect.width;
+  for (const el of document.querySelectorAll('#game .hud .pp, #game .hud .center-box')) {
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const sx0 = r.left - g.rect.left - 4;
+    const sx1 = r.right - g.rect.left + 4;
+    const sy0 = r.top - g.rect.top - 4;
+    const sy1 = r.bottom - g.rect.top + 4;
+    out.push({ x0: stageW - sx1, y0: sy0, x1: stageW - sx0, y1: sy1 });
+  }
+  return out;
+}
+
+function placeLabelRect(text, box, { size = 14, stageW = 1000, stageH = 600, hudObs = [], avoidBoxes = [], placedLabels = [] } = {}) {
+  ctx.save();
+  ctx.font = `800 ${size}px system-ui, sans-serif`;
+  const tw = ctx.measureText(text).width + 16;
+  const th = size + 12;
+  ctx.restore();
+
+  const clampX = (x) => Math.max(4, Math.min(stageW - tw - 4, x));
+  const clampY = (y) => Math.max(4, Math.min(stageH - th - 4, y));
+  const mk = (x, y) => {
+    const x0 = clampX(x), y0 = clampY(y);
+    return { x0, y0, x1: x0 + tw, y1: y0 + th };
+  };
+
+  let hudMaxY = 0;
+  for (const o of hudObs) {
+    if (Math.min(box.x1, o.x1) > Math.max(box.x0, o.x0)) hudMaxY = Math.max(hudMaxY, o.y1);
+  }
+
+  const candidates = [
+    mk(box.x1 - tw, box.y0 - th - 4),        // above, visual-left aligned
+    mk(box.x0, box.y0 - th - 4),             // above, visual-right aligned
+    mk(box.x1 - tw - 6, box.y0 + 6),         // inside top, visual-left
+    mk(box.x0 + 6, box.y0 + 6),              // inside top, visual-right
+  ];
+  if (hudMaxY > box.y0 && hudMaxY + 4 + th <= Math.max(box.y1, stageH - 8)) {
+    candidates.push(
+      mk(box.x1 - tw - 6, hudMaxY + 4),      // inside box just below HUD card (e.g. 320x640)
+      mk(box.x0 + 6, hudMaxY + 4),
+      mk((box.x0 + box.x1 - tw) / 2, hudMaxY + 4),
+    );
+  }
+  candidates.push(
+    mk(box.x1 - tw, box.y1 + 4),             // below box, visual-left
+    mk(box.x0, box.y1 + 4),                  // below box, visual-right
+    mk(box.x1 - tw - 6, box.y1 - th - 6),    // inside bottom, visual-left
+    mk(box.x0 + 6, box.y1 - th - 6),         // inside bottom, visual-right
+    mk((box.x0 + box.x1 - tw) / 2, box.y1 - th - 6),
+  );
+
+  let best = candidates[0], bestCost = Infinity;
+  for (const cand of candidates) {
+    let cost = 0;
+    for (const o of hudObs) cost += overlapArea(cand, o) * 12;
+    for (const l of placedLabels) cost += overlapArea(cand, l) * 12;
+    for (const b of avoidBoxes) cost += overlapArea(cand, b) * 6;
+    if (cost === 0) return cand;
+    if (cost < bestCost) { bestCost = cost; best = cand; }
+  }
+  return best;
+}
+
+function drawLabelRect(text, rect, bg, fg, size = 16) {
   ctx.save();
   ctx.scale(-1, 1);
   ctx.font = `800 ${size}px system-ui, sans-serif`;
-  const tw = ctx.measureText(text).width + 16, th = size + 12;
-  const clampedRight = Math.min(stageW - 4, Math.max(tw + 4, xRight));
-  const lx = -clampedRight, ly = Math.max(4, yTop - th - 4);
+  const tw = rect.x1 - rect.x0, th = rect.y1 - rect.y0;
+  const lx = -rect.x1, ly = rect.y0;
   ctx.fillStyle = bg;
   ctx.beginPath();
   ctx.roundRect(lx, ly, tw, th, 8);
@@ -905,26 +1003,44 @@ function draw(poses, results) {
   const pad = 0.02;
   const boxRect = (b) => [g.ox + (b.x0 - pad) * g.w, g.oy + (b.y0 - pad * 2) * g.h, (b.w + pad * 2) * g.w, (b.h + pad * 4) * g.h];
   const anyLost = results.some((r) => r.lost);
+  const stageW = g.rect.width, stageH = g.rect.height;
+  const hudObs = getHudObstaclesCanvas(g);
+  const placedLabels = [];
+  const toScreen = (r) => ({ x0: stageW - r.x1, y0: r.y0, x1: stageW - r.x0, y1: r.y1 });
 
+  // Precompute locked player boxes & bystander boxes so labels avoid both HUD and other boxes
+  const playerDraw = results.map((r, i) => {
+    if (!r.lm) return null;
+    const [x, y, w, h] = boxRect(personBox(r.lm));
+    return { i, r, x, y, w, h, rect: { x0: x, y0: y, x1: x + w, y1: y + h } };
+  });
+  const playerBoxes = playerDraw.filter(Boolean).map((d) => d.rect);
+  const bystanderDraw = [];
   poses.forEach((p, idx) => {
     if (results.some((r) => r.index === idx || r.absorbed?.includes(idx))) return;
     const [x, y, w, h] = boxRect(personBox(p.lm));
+    bystanderDraw.push({ idx, x, y, w, h, rect: { x0: x, y0: y, x1: x + w, y1: y + h } });
+  });
+
+  // Draw bystander dashed boxes first (under player skeletons)
+  for (const b of bystanderDraw) {
     ctx.save();
     ctx.strokeStyle = 'rgba(255,255,255,0.48)';
     ctx.lineWidth = 2;
     ctx.setLineDash([8, 8]);
     ctx.beginPath();
-    ctx.roundRect(x, y, w, h, 14);
+    ctx.roundRect(b.x, b.y, b.w, b.h, 14);
     ctx.stroke();
     ctx.restore();
-    drawLabel(anyLost ? '按一下鎖定' : '旁觀（唔計）', x + w, y, 'rgba(11,15,23,0.78)', '#f0f5fc', 13, g.rect.width);
-  });
+  }
 
-  results.forEach((r, i) => {
+  const layoutLabels = [];
+  // Draw locked players and place their labels first (avoiding HUD & other player box)
+  for (const d of playerDraw) {
+    if (!d) continue;
+    const { i, r, x, y, w, h, rect } = d;
     const col = session.players.length === 1 ? SOLO_COLOR : COLORS[i];
-    if (!r.lm) return;
     const good = r.m?.ok;
-    const [x, y, w, h] = boxRect(personBox(r.lm));
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineWidth = 4.5;
@@ -953,14 +1069,39 @@ function draw(poses, results) {
     ctx.roundRect(x, y, w, h, 14);
     ctx.stroke();
     ctx.restore();
-    const lblText = g.rect.width < 420 ? playerName(i) : `已鎖定・${playerName(i)}`;
-    drawLabel(lblText, x + w, y, good ? col : '#fbbf24', '#09110a', g.rect.width < 420 ? 12 : 14, g.rect.width);
-  });
+    const lblText = stageW < 420 ? playerName(i) : `已鎖定・${playerName(i)}`;
+    const lblSize = stageW < 420 ? 12 : 14;
+    const otherPlayerBoxes = playerDraw.filter((o) => o && o.i !== i).map((o) => o.rect);
+    const lblRect = placeLabelRect(lblText, rect, {
+      size: lblSize, stageW, stageH, hudObs, avoidBoxes: otherPlayerBoxes, placedLabels,
+    });
+    placedLabels.push(lblRect);
+    drawLabelRect(lblText, lblRect, good ? col : '#fbbf24', '#09110a', lblSize);
+    layoutLabels.push({ kind: 'player', player: i, text: lblText, ...toScreen(lblRect) });
+  }
+
+  // Place bystander labels avoiding HUD, all player boxes, and all placed labels
+  for (const b of bystanderDraw) {
+    const lblText = anyLost ? '按一下鎖定' : '旁觀（唔計）';
+    const lblRect = placeLabelRect(lblText, b.rect, {
+      size: 13, stageW, stageH, hudObs, avoidBoxes: playerBoxes, placedLabels,
+    });
+    placedLabels.push(lblRect);
+    drawLabelRect(lblText, lblRect, 'rgba(11,15,23,0.78)', '#f0f5fc', 13);
+    layoutLabels.push({ kind: 'bystander', text: lblText, ...toScreen(lblRect) });
+  }
+
+  lastOverlayLayout = {
+    labels: layoutLabels,
+    playerBoxes: playerBoxes.map(toScreen),
+    bystanderBoxes: bystanderDraw.map((b) => toScreen(b.rect)),
+  };
 
   renderDebugPanels(results);
 }
 
 function renderDebugPanels(results) {
+  syncDebugBodyClasses();
   ui.forEach((u, i) => {
     const show = settings.debug && session && i < session.players.length && results[i];
     u.debug.classList.toggle('hidden', !show);
@@ -985,7 +1126,12 @@ function renderDebugPanels(results) {
       if (metrics) rows.push({ cls: '', text: metrics });
     }
     rows.push({ cls: '', text: `推論：${camera.detectMs.toFixed(0)}ms` });
-    u.debug.innerHTML = rows.map((row) => `<div class="dbg-row ${row.cls}">${esc(row.text)}</div>`).join('');
+    const summaryText = `追蹤：${trackLabel}｜${stateLabel}｜${camera.detectMs.toFixed(0)}ms`;
+    if (!u.debug.querySelector('.dbg-bar')) {
+      u.debug.innerHTML = `<div class="dbg-bar"><span class="dbg-summary"></span><button type="button" class="dbg-toggle" aria-expanded="${u.debugExpanded}">${u.debugExpanded ? '收合' : '展開'}</button></div><div class="dbg-rows"></div>`;
+    }
+    u.debug.querySelector('.dbg-summary').textContent = summaryText;
+    u.debug.querySelector('.dbg-rows').innerHTML = rows.map((row) => `<div class="dbg-row ${row.cls}">${esc(row.text)}</div>`).join('');
   });
 }
 
@@ -1112,6 +1258,7 @@ if (SIM) {
     get lost() { return session ? session.players.map((p) => p.tracker.lost) : []; },
     get turnHints() { return session ? session.players.map((p) => p.last.m?.turnHint ?? null) : []; },
     get elapsed() { return session?.elapsed ?? 0; },
+    get overlayLayout() { return lastOverlayLayout; },
     get board() { return board; },
   };
 }
