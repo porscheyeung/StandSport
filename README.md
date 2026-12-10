@@ -21,8 +21,10 @@
 
 - **100% 本地處理**：鏡頭影像只在瀏覽器記憶體內即時運算，**不上傳、不錄影、不儲存任何畫面**。
 - **學校網絡可用**：`@mediapipe/tasks-vision 1.2.3`、WASM 及 Full／Lite 姿勢模型均已打包在 repo 內，封鎖外網時仍可正常運行，並透過 CSP 及攔截器阻擋 MediaPipe 向 `odml.pa.googleapis.com` 發送統計。
-- **離線快取**：透過版本化同源 Service Worker（`sw.js`）快取 app shell、WASM 與模型，備妥後可離線重開。
-- **鎖定玩家防搶人**：開賽後鎖定玩家，離場不會自動跳去計旁觀者，可返回原位接續或點擊畫面重新鎖定（重鎖後須重新校準）。
+- **離線快取**：透過版本化同源 Service Worker（`sw.js`，v1.1.0）快取 app shell、WASM 與模型，備妥後可離線重開。
+- **軀幹穩定追蹤與自動重鎖**：改以軀幹中心與尺寸配對（唔受舉手／彎腰／低幀率影響），自動去重 MediaPipe 同人重疊骨架；鎖定者在場時旁人走近不可搶位，離開後返回可自動重新鎖定並保留分數，亦保留點擊畫面手動重鎖。
+- **轉身防重疊與 3D 補償**：內建左右關鍵點標籤一致性修正（防止轉身對調導致交替動作錯邊）及 3D 體軸冠狀面量度，轉身超過 60° 而動作需要正面時自動提示「請面向鏡頭」。
+- **預設輕鬆級與除錯骨架**：預設判定級別為「輕鬆」（另設標準／嚴格三級），設定內開啟骨架除錯即可即時檢視追蹤狀態、缺失關鍵點與各部位可見度。
 - **獨立儲存空間**：所有設定與本機龍虎榜使用 `stand-sport:*:v1` 前綴，與同網域其他專案（如 `sport-arena:`）完全隔離。
 
 ## 本機執行與測試
@@ -40,7 +42,7 @@ npm run test:real  # 執行真 MediaPipe 模型端到端測試（需要 ffmpeg�
 
 ## 門檻調整說明
 
-所有難度門檻集中於 `js/config.mjs` 的 `THRESHOLDS` 物件（分為 `easy` 輕鬆、`standard` 標準、`strict` 嚴格三級）。改動門檻後必須執行 `npm test` 驗證所有正反例與真人數據回歸。詳見 `docs/CALIBRATION.md` 與 `docs/TEST-RESULTS.md`。
+所有難度門檻集中於 `js/config.mjs` 的 `THRESHOLDS` 物件（分為 `easy` 輕鬆〔預設〕、`standard` 標準、`strict` 嚴格三級）。改動門檻後必須執行 `npm test` 及 `npm run test:real` 驗證正反例、旋轉矩陣與真人數據回歸。詳見 `docs/CALIBRATION.md`、`docs/ROTATION-AUDIT.md` 與 `docs/TEST-RESULTS.md`。
 
 ## 免責聲明
 
