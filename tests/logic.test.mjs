@@ -652,3 +652,285 @@ test('本地模型與 WASM 雜湊與清單完全一致', () => {
     assert.equal(actual, expected, `${rel} SHA-256 不符`);
   }
 });
+
+test('v1.1 重做回歸：旁人橫過鎖定者（不同大小／陣列順序／短暫遮擋）、重疊貼近深蹲、等距候選均不可搶鎖或代計分', () => {
+  // 1. Opus crossing matrix: bystander walks 0.15 -> 0.85 at 0.4/s across locked player at 0.5 (s=0.75), then squats 3x
+  const crossingCases = [
+    { name: '旁人較近鏡頭無遮擋 (s=0.95)', byS: 0.95, order: 'byFirst', occlude: false, dropVis: false },
+    { name: '旁人較近鏡頭遮擋0.3s (s=0.95)', byS: 0.95, order: 'byFirst', occlude: true, dropVis: false },
+    { name: '旁人較小無遮擋 (s=0.60)', byS: 0.60, order: 'byFirst', occlude: false, dropVis: false },
+    { name: '同大小旁人排前無遮擋', byS: 0.75, order: 'byFirst', occlude: false, dropVis: false },
+    { name: '同大小玩家排前無遮擋', byS: 0.75, order: 'plFirst', occlude: false, dropVis: false },
+    { name: '同大小陣列順序交替', byS: 0.75, order: 'alt', occlude: false, dropVis: false },
+    { name: '同大小重疊時玩家可見度下降', byS: 0.75, order: 'byFirst', occlude: false, dropVis: true },
+    { name: '同大小重疊時遮擋0.3s', byS: 0.75, order: 'byFirst', occlude: true, dropVis: false },
+  ];
+  for (const tc of crossingCases) {
+    const sess = createSession({ exercise: 'squat', level: 'easy', playerCount: 1, mode: 'free' });
+    let t = 0;
+    for (let i = 0; i < 150; i++) {
+      t += 1 / 30;
+      sess.step([{ lm: standing({ cx: 0.5, s: 0.75 }), world: null }], t);
+    }
+    assert.equal(sess.phase, 'play');
+    // 0.15 -> 0.85 at 0.4/s (1.75s = 53 frames at 30fps)
+    for (let i = 0; i <= 53; i++) {
+      t += 1 / 30;
+      const byX = 0.15 + (0.70 * i) / 53;
+      const overlap = Math.abs(byX - 0.5) < 0.06;
+      const byPose = { lm: standing({ cx: byX, s: tc.byS, visibility: 0.99 }), world: null };
+      const plPose = { lm: standing({ cx: 0.5, s: 0.75, visibility: overlap && tc.dropVis ? 0.45 : 0.95 }), world: null };
+      let poses;
+      if (overlap && tc.occlude) poses = [byPose];
+      else if (tc.order === 'byFirst' || (tc.order === 'alt' && i % 2 === 0)) poses = [byPose, plPose];
+      else poses = [plPose, byPose];
+      sess.step(poses, t);
+    }
+    const lockAfterCross = sess.players[0].tracker.lockBox?.cx;
+    assert.ok(Math.abs(lockAfterCross - 0.5) < 0.05, `${tc.name} 橫過後鎖定應留在 0.50，實得 ${lockAfterCross}`);
+    for (const fr of timeline('squat', [[0, 0.1], ...reps(3), [0, 0.2]], { opts: { cx: 0.85, s: tc.byS } })) {
+      t += 1 / 30;
+      sess.step([{ lm: fr.lm, world: null }, { lm: standing({ cx: 0.5, s: 0.75 }), world: null }], t);
+    }
+    assert.equal(sess.players[0].score, 0, `${tc.name} 旁人深蹲 3 下不可令玩家加分`);
+  }
+
+  // 2. Opus dx=0.04 bystander squatting closely -> 0
+  {
+    const sess = createSession({ exercise: 'squat', level: 'easy', playerCount: 1, mode: 'free' });
+    let t = 0;
+    for (let i = 0; i < 150; i++) {
+      t += 1 / 30;
+      sess.step([{ lm: standing({ cx: 0.50, s: 0.75, visibility: 0.82 }), world: null }], t);
+    }
+    for (const fr of timeline('squat', [[0, 0.1], ...reps(4), [0, 0.2]], { opts: { cx: 0.54, s: 0.75, visibility: 0.99 } })) {
+      t += 1 / 30;
+      sess.step([{ lm: fr.lm, world: null }, { lm: standing({ cx: 0.50, s: 0.75, visibility: 0.82 }), world: null }], t);
+    }
+    assert.equal(sess.players[0].score, 0, '旁人緊貼 dx=0.04 深蹲不可加分');
+  }
+
+  // 3. Sol overlapping high-vis bystander walking 0.71 -> 0.506 then squatting 4x while vis=0.82 player stands at 0.50 -> 0
+  {
+    const sess = createSession({ exercise: 'squat', level: 'easy', playerCount: 1, mode: 'free' });
+    let t = 0;
+    for (let i = 0; i < 150; i++) {
+      t += 1 / 30;
+      sess.step([{ lm: standing({ cx: 0.50, s: 0.75, visibility: 0.82 }), world: null }], t);
+    }
+    for (let i = 0; i <= 30; i++) {
+      t += 1 / 30;
+      const byX = 0.71 - (0.204 * i) / 30;
+      sess.step([
+        { lm: standing({ cx: byX, s: 0.75, visibility: 0.99 }), world: null },
+        { lm: standing({ cx: 0.50, s: 0.75, visibility: 0.82 }), world: null },
+      ], t);
+    }
+    for (const fr of timeline('squat', [[0, 0.1], ...reps(4), [0, 0.2]], { opts: { cx: 0.506, s: 0.75, visibility: 0.99 } })) {
+      t += 1 / 30;
+      sess.step([
+        { lm: fr.lm, world: null },
+        { lm: standing({ cx: 0.50, s: 0.75, visibility: 0.82 }), world: null },
+      ], t);
+    }
+    assert.equal(sess.players[0].score, 0, '高可見度旁人走近至 0.506 深蹲 4 下不可令原玩家得分');
+  }
+
+  // 4. Sol equidistant candidates (0.42 & 0.58 around 0.50) in assignPlayers -> ambiguous pause, lock unchanged
+  {
+    const tr = createTracker();
+    assignPlayers([tr], [{ lm: standing({ cx: 0.50, s: 0.75 }), world: null }], 1.0);
+    const res = assignPlayers([tr], [
+      { lm: standing({ cx: 0.42, s: 0.75 }), world: null },
+      { lm: standing({ cx: 0.58, s: 0.75 }), world: null },
+    ], 1.2);
+    assert.equal(res[0].index, -1, '等距候選必須略過本幀');
+    assert.equal(res[0].ambiguous, true, '等距候選必須標記 ambiguous=true');
+    assert.equal(res[0].lost, false, '等距候選不可即時變 lost');
+    assert.ok(Math.abs(tr.lockBox.cx - 0.50) < 0.001, '等距候選不可更新鎖定位置');
+  }
+});
+
+test('v1.1 重做回歸：10 款動作難度單調放寬掃描（15/20/24/30 fps × 7 速度）：輕鬆 ≥ 標準 ≥ 嚴格，零難度倒置', () => {
+  const fpsList = [15, 20, 24, 30];
+  const durList = [0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.60];
+  const runAtFps = (ex, level, frames, warmupLm, fps) => {
+    const pl = createPlayer({ exercise: ex, level });
+    let t = 0;
+    for (let i = 0; i < Math.max(10, Math.round(0.5 * fps)); i++) {
+      t += 1 / fps;
+      pl.update([{ lm: warmupLm, world: null }], t, 1, 'ready');
+    }
+    pl.resetForPlay();
+    for (const fr of frames) pl.update([{ lm: fr.lm, world: null }], t + fr.t, 1, 'play');
+    return pl.score;
+  };
+  const makeJumpSeq = (fps, dur) => {
+    const frames = [];
+    let t = 0;
+    const pushPhase = (secs, fn) => {
+      const n = Math.max(2, Math.round(secs * fps));
+      for (let i = 1; i <= n; i++) { t += 1 / fps; frames.push({ t, lm: fn(i / n) }); }
+    };
+    pushPhase(0.25, () => standing());
+    for (let r = 0; r < 4; r++) {
+      pushPhase(dur, (u) => squatJumpPose(u));
+      pushPhase(0.10, () => squatJumpPose(1));
+      pushPhase(dur * 0.85, (u) => squatJumpPose(1 + u));
+      pushPhase(0.14, () => squatJumpPose(2));
+      pushPhase(dur * 0.7, (u) => squatJumpPose(2 + u));
+      pushPhase(0.25, () => squatJumpPose(3));
+    }
+    return frames;
+  };
+  const sweepSpecs = [
+    ['squat', () => standing(), (fps, d) => timeline('squat', [[0, 0.25], ...reps(4, d, d, 1, 0.12), [0, 0.25]], { fps })],
+    ['jack', () => standing(), (fps, d) => timeline('jack', [[0, 0.25], ...reps(4, d, d, 1, 0.12), [0, 0.25]], { fps })],
+    ['knees', () => standing(), (fps, d) => timeline('kneeL', [[0, 0.25], ...altReps(2, 'kneeL', 'kneeR', d, d, 1), [0, 0.25]], { fps })],
+    ['cross_crunch', () => crossCrunchPose(0), (fps, d) => timeline('crossCrunchL', [[0, 0.25], ...altReps(2, 'crossCrunchL', 'crossCrunchR', d, d, 1), [0, 0.25]], { fps })],
+    ['windmill', () => windmillPose(0), (fps, d) => timeline('windmillL', [[0, 0.25], ...altReps(2, 'windmillL', 'windmillR', d, d, 1), [0, 0.25]], { fps })],
+    ['side_lunge', () => sideLungePose(0), (fps, d) => timeline('sideLungeL', [[0, 0.25], ...altReps(2, 'sideLungeL', 'sideLungeR', d, d, 1), [0, 0.25]], { fps })],
+    ['cross_punch', () => crossPunchPose(0), (fps, d) => timeline('crossPunchL', [[0, 0.25], ...altReps(2, 'crossPunchL', 'crossPunchR', d, d, 1), [0, 0.25]], { fps })],
+    ['squat_jump', () => standing(), (fps, d) => makeJumpSeq(fps, d)],
+    ['squat_hold', () => standing(), (fps, d) => Array.from({ length: Math.round((2.0 + d * 4) * fps) }, (_, i) => ({ t: (i + 1) / fps, lm: standing({ bend: 46 }) }))],
+    ['single_leg_balance', () => standing({ armsOut: true }), (fps, d) => Array.from({ length: Math.round((2.0 + d * 4) * fps) }, (_, i) => ({ t: (i + 1) / fps, lm: balancePose(1, { side: 'l' }) }))],
+  ];
+
+  for (const [ex, warmFn, seqFn] of sweepSpecs) {
+    const isHold = EXERCISES[ex].kind === 'hold';
+    const tol = isHold ? 0.05 : 0;
+    let easyTotal = 0;
+    for (const fps of fpsList) {
+      for (const d of durList) {
+        const frames = seqFn(fps, d);
+        const sE = runAtFps(ex, 'easy', frames, warmFn(), fps);
+        const sS = runAtFps(ex, 'standard', frames, warmFn(), fps);
+        const sH = runAtFps(ex, 'strict', frames, warmFn(), fps);
+        easyTotal += sE;
+        assert.ok(sE + tol >= sS, `${ex} ${fps}fps d=${d}s 難度倒置：easy(${sE}) < standard(${sS})`);
+        assert.ok(sS + tol >= sH, `${ex} ${fps}fps d=${d}s 難度倒置：standard(${sS}) < strict(${sH})`);
+      }
+    }
+    if (!isHold) assert.equal(easyTotal, 112, `${ex} 預設 easy 應在全部 28 組（112 下）達到 100%，實得 ${easyTotal}/112`);
+  }
+
+  // Moderate-amplitude check (k=0.72) also strictly monotonic: easy >= standard >= strict
+  for (const [ex, warmFn, frames] of [
+    ['squat', () => standing(), timeline('squat', [[0, 0.25], ...reps(4, 0.4, 0.4, 0.72, 0.12), [0, 0.25]], { fps: 20 })],
+    ['jack', () => standing(), timeline('jack', [[0, 0.25], ...reps(4, 0.4, 0.4, 0.72, 0.12), [0, 0.25]], { fps: 20 })],
+    ['knees', () => standing(), timeline('kneeL', [[0, 0.25], ...altReps(2, 'kneeL', 'kneeR', 0.35, 0.35, 0.65), [0, 0.25]], { fps: 20 })],
+    ['cross_crunch', () => crossCrunchPose(0), timeline('crossCrunchL', [[0, 0.25], ...altReps(2, 'crossCrunchL', 'crossCrunchR', 0.35, 0.35, 0.75), [0, 0.25]], { fps: 20 })],
+    ['side_lunge', () => sideLungePose(0), timeline('sideLungeL', [[0, 0.25], ...altReps(2, 'sideLungeL', 'sideLungeR', 0.35, 0.35, 0.72), [0, 0.25]], { fps: 20 })],
+  ]) {
+    const sE = runAtFps(ex, 'easy', frames, warmFn(), 20);
+    const sS = runAtFps(ex, 'standard', frames, warmFn(), 20);
+    const sH = runAtFps(ex, 'strict', frames, warmFn(), 20);
+    assert.ok(sE >= sS && sS >= sH, `${ex} 中等幅度應滿足 easy(${sE}) >= standard(${sS}) >= strict(${sH})`);
+  }
+});
+
+test('v1.1 重做回歸：預設「輕鬆（easy）」難度下全部核心防作弊反例均為 0', () => {
+  // Squat: bow + knee lifts -> 0 on easy
+  const bow = Array.from({ length: 60 }, (_, i) => {
+    const k = i < 20 ? i / 20 : i < 40 ? 1 - (i - 20) / 20 : 0;
+    return { t: (i + 1) / 30, lm: standing({ bend: 35 * k, lean: 72 * k }) };
+  });
+  assert.equal(runPlayer('squat', bow, { level: 'easy' }).score, 0, 'easy 深蹲彎腰');
+  assert.equal(runPlayer('squat', timeline('kneeL', [[0, 0.3], ...reps(2), [0, 0.1, 'kneeR'], ...reps(2), [0, 0.3]]), { level: 'easy' }).score, 0, 'easy 深蹲抬腳');
+
+  // Jack: arms-only, legs-only, single-arm, single-step, flat-slide -> 0 on easy
+  const mkCycle = (fn) => {
+    const out = []; let t = 0;
+    for (let r = 0; r < 3; r++) for (let i = 0; i < 30; i++) {
+      t += 1 / 30;
+      const k = i < 12 ? i / 12 : i < 18 ? 1 : Math.max(0, 1 - (i - 18) / 10);
+      out.push({ t, lm: fn(k) });
+    }
+    return out;
+  };
+  assert.equal(runPlayer('jack', mkCycle((k) => standing({ arm: 12 + 158 * k, spread: 8 })), { level: 'easy' }).score, 0, 'easy 開合跳只舉手');
+  assert.equal(runPlayer('jack', mkCycle((k) => standing({ arm: 12, spread: 8 + 42 * k })), { level: 'easy' }).score, 0, 'easy 開合跳只開腳');
+  assert.equal(runPlayer('jack', mkCycle((k) => standing({ armL: 12 + 158 * k, armR: 12, spread: 8 + 42 * k, jumpY: 0.06 * Math.sin(k * Math.PI) })), { level: 'easy' }).score, 0, 'easy 開合跳單臂');
+  assert.equal(runPlayer('jack', mkCycle((k) => standing({ arm: 12 + 158 * k, spreadL: 8 + 65 * k, spreadR: 8, jumpY: 0.06 * Math.sin(k * Math.PI) })), { level: 'easy' }).score, 0, 'easy 開合跳單邊踏步');
+  assert.equal(runPlayer('jack', mkCycle((k) => standing({ arm: 12 + 158 * k, spread: 8 + 42 * k, jumpY: 0 })), { level: 'easy' }).score, 0, 'easy 開合跳貼地滑');
+
+  // Knees: both-feet jump + lean -> 0 on easy
+  const bothJump = Array.from({ length: 60 }, (_, i) => {
+    const k = i % 20 < 10 ? (i % 20) / 10 : (20 - (i % 20)) / 10;
+    return { t: (i + 1) / 30, lm: standing({ liftL: 0.9 * k, liftR: 0.9 * k, airL: 0.14 * k, airR: 0.14 * k }) };
+  });
+  assert.equal(runPlayer('knees', bothJump, { level: 'easy' }).score, 0, 'easy 提腿雙腳齊跳');
+
+  // Cross crunch: same-side + knee-only -> 0 on easy
+  for (const opts of [{ sameSideCheat: true }, { kneeOnly: true }]) {
+    const seq = Array.from({ length: 60 }, (_, i) => {
+      const k = i < 20 ? i / 20 : i < 30 ? 1 : Math.max(0, 1 - (i - 30) / 20);
+      return { t: (i + 1) / 30, lm: crossCrunchPose(k, { side: 'l', ...opts }) };
+    });
+    assert.equal(runPlayer('cross_crunch', seq, { level: 'easy', moveForWarmup: crossCrunchPose }).score, 0, `easy 交錯碰膝 ${JSON.stringify(opts)}`);
+  }
+
+  // Windmill, side_lunge, cross_punch, single_leg_balance, squat_jump anti-cheat on easy
+  const wmSame = Array.from({ length: 60 }, (_, i) => {
+    const k = i < 20 ? i / 20 : i < 30 ? 1 : Math.max(0, 1 - (i - 30) / 20);
+    return { t: (i + 1) / 30, lm: windmillPose(k, { side: 'l', sameSideCheat: true }) };
+  });
+  assert.equal(runPlayer('windmill', wmSame, { level: 'easy', moveForWarmup: () => windmillPose(0) }).score, 0, 'easy 風車同側');
+
+  const slDbl = Array.from({ length: 60 }, (_, i) => {
+    const k = i < 20 ? i / 20 : i < 30 ? 1 : Math.max(0, 1 - (i - 30) / 20);
+    return { t: (i + 1) / 30, lm: sideLungePose(k, { side: 'l', doubleKneeCheat: true }) };
+  });
+  assert.equal(runPlayer('side_lunge', slDbl, { level: 'easy', moveForWarmup: () => sideLungePose(0) }).score, 0, 'easy 側弓步雙膝同屈');
+
+  for (const opts of [{ straightCheat: true }, { bothCheat: true }]) {
+    const seq = Array.from({ length: 50 }, (_, i) => {
+      const k = i < 15 ? i / 15 : i < 25 ? 1 : Math.max(0, 1 - (i - 25) / 15);
+      return { t: (i + 1) / 30, lm: crossPunchPose(k, { side: 'l', ...opts }) };
+    });
+    assert.equal(runPlayer('cross_punch', seq, { level: 'easy', moveForWarmup: () => crossPunchPose(0) }).score, 0, `easy 出拳 ${JSON.stringify(opts)}`);
+  }
+
+  const balCalf = Array.from({ length: 60 }, (_, i) => ({ t: (i + 1) / 30, lm: balancePose(1, { side: 'l', closeToCalf: true }) }));
+  assert.equal(runPlayer('single_leg_balance', balCalf, { level: 'easy', moveForWarmup: () => standing({ armsOut: true }) }).score, 0, 'easy 金雞獨立靠小腿');
+  assert.equal(runPlayer('squat_jump', timeline('squat', [[0, 0.2], ...reps(3), [0, 0.2]]), { level: 'easy' }).score, 0, 'easy 深蹲跳只蹲唔跳');
+});
+
+test('v1.1 建議優化：低幀率（6/8/10fps）深蹲跳準確計數；耐力固定低頻率與突發停格區分驗證', () => {
+  // Low-FPS squat jump (6/8/10 fps) adapts maxFrameGap cleanly
+  for (const fps of [6, 8, 10]) {
+    const pl = createPlayer({ exercise: 'squat_jump', level: 'easy' });
+    let t = 0;
+    for (let i = 0; i < 10; i++) { t += 1 / fps; pl.update([{ lm: standing(), world: null }], t, 1, 'ready'); }
+    pl.resetForPlay();
+    for (let i = 0; i < 6; i++) { t += 1 / fps; pl.update([{ lm: standing(), world: null }], t, 1, 'play'); }
+    for (let r = 0; r < 3; r++) {
+      for (const k of [0.3, 0.7, 1.0, 1.0, 1.4, 2.0, 2.0, 2.5, 3.0, 3.0, 3.0]) {
+        t += 1 / fps;
+        pl.update([{ lm: squatJumpPose(k), world: null }], t, 1, 'play');
+      }
+    }
+    assert.equal(pl.score, 3, `squat_jump ${fps}fps 應準確計 3 下，實得 ${pl.score}`);
+  }
+
+  // Hold low-frequency fixed interval (0.40s = 2.5fps) + occasional 0.45s delay vs true 0.80s freeze (> holdMaxDt=0.55s)
+  const slowFrames = [];
+  let th = 0;
+  for (let i = 0; i < 8; i++) { th += 0.40; slowFrames.push({ t: th, lm: standing({ bend: 46 }) }); } // 0.4 acquire + 2.8s hold
+  th += 0.45; // single inference lag (<= 0.55s) -> continues
+  slowFrames.push({ t: th, lm: standing({ bend: 46 }) });
+  for (let i = 0; i < 3; i++) { th += 0.40; slowFrames.push({ t: th, lm: standing({ bend: 46 }) }); }
+  const rOk = runPlayer('squat_hold', slowFrames, { level: 'easy', moveForWarmup: () => standing({ bend: 0 }) });
+  assert.equal(rOk.pl.counter.ended, false, '偶發 0.45s 推論延遲不應誤判停格');
+  assert.ok(rOk.score >= 4.0 && rOk.score <= 4.7, `低頻率有效時間應準確累加，實得 ${rOk.score}`);
+
+  // True freeze (0.80s > 0.55s) must terminate immediately WITHOUT crediting the 0.80s gap
+  const freezeFrames = [];
+  th = 0;
+  for (let i = 0; i < 6; i++) { th += 0.40; freezeFrames.push({ t: th, lm: standing({ bend: 46 }) }); } // ~2.0s hold
+  th += 0.80; // true freeze
+  freezeFrames.push({ t: th, lm: standing({ bend: 46 }) });
+  const rFrz = runPlayer('squat_hold', freezeFrames, { level: 'easy', moveForWarmup: () => standing({ bend: 0 }) });
+  assert.equal(rFrz.pl.counter.ended, true, '超過 holdMaxDt (0.55s) 真正停格應結算');
+  assert.ok(rFrz.score <= 2.1, `停格空檔 0.80s 必須計為 0 秒，實得 ${rFrz.score}`);
+});

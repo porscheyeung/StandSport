@@ -1,8 +1,9 @@
 // 真 MediaPipe PoseLandmarker 端到端測試：用 FFmpeg 合成假鏡頭影片，經真實 getUserMedia → PoseLandmarker → 遊戲介面計數
-// 用法：npm run test:real   （支援 --url https://...、--model lite、指定場景名如 node tests/real-video.mjs squat squat2p）
+// 用法：npm run test:real   （支援 --url https://...、--model lite、--screenshots <dir>、指定場景名如 node tests/real-video.mjs squat squat2p）
 import { chromium } from '@playwright/test';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -12,9 +13,22 @@ const args = process.argv.slice(2);
 const opt = (flag, def = null) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : def; };
 const urlArg = opt('--url');
 const modelArg = opt('--model', 'full');
-const only = args.filter((a, i) => !a.startsWith('--') && !['--url', '--model'].includes(args[i - 1]));
+const screenshotDir = opt('--screenshots');
+const only = args.filter((a, i) => !a.startsWith('--') && !['--url', '--model', '--screenshots'].includes(args[i - 1]));
 const ff = (a) => execFileSync('ffmpeg', ['-loglevel', 'error', '-y', ...a]);
 const LEAD = 26;
+
+async function findFreePort(preferred = 4193) {
+  const tryPort = (p) => new Promise((res) => {
+    const srv = createServer();
+    srv.once('error', () => res(null));
+    srv.listen(p, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => res(port));
+    });
+  });
+  return (await tryPort(preferred)) ?? (await tryPort(0));
+}
 
 function frameFile(a, b) {
   if (!b) return `${fx}/${a}.jpg`;
@@ -40,6 +54,8 @@ function buildVideo(name, seq) {
 const cyc = (n, up, rest, d, upB = rest, restB = rest) => Array(n).fill([[up, upB, d], [rest, restB, d]]).flat();
 const solo = (seq) => seq.map(([a, , d]) => [a, null, d]);
 
+// Two-window hold video: fast hosts calibrate during the first 11s stand and hold in the first 7.5s window;
+// heavily loaded hosts that finish model init later cleanly calibrate during the second 10s stand and hold in the second 7.5s window.
 const SCENARIOS = {
   squat: {
     setup: { players: 1, ex: 'squat', repMode: 'free' },
@@ -58,21 +74,22 @@ const SCENARIOS = {
   },
   squat_hold: {
     setup: { players: 1, ex: 'squat_hold', holdMode: 'endurance' },
-    seq: solo([['sq_stand', 0, 13], ['sq_bottom', 0, 7.5], ['sq_stand', 0, 60]]),
+    seq: solo([['sq_stand', 0, 11], ['sq_bottom', 0, 7.5], ['sq_stand', 0, 10], ['sq_bottom', 0, 7.5], ['sq_stand', 0, 45]]),
     hold: true,
   },
   single_leg_balance: {
     setup: { players: 1, ex: 'single_leg_balance', holdMode: 'endurance' },
-    seq: solo([['sq_stand', 0, 13], ['knee_high', 0, 7.5], ['sq_stand', 0, 60]]),
+    seq: solo([['sq_stand', 0, 11], ['knee_high', 0, 7.5], ['sq_stand', 0, 10], ['knee_high', 0, 7.5], ['sq_stand', 0, 45]]),
     hold: true,
   },
 };
 
-const port = 4193;
+const port = urlArg ? null : await findFreePort(4193);
 const server = urlArg ? null : spawn('node', ['tools/serve.mjs', String(port)], { stdio: 'ignore' });
 const base = urlArg || `http://127.0.0.1:${port}/`;
 await new Promise((r) => setTimeout(r, 700));
-mkdirSync('test-results', { recursive: true });
+const shotDir = screenshotDir ? resolve(screenshotDir) : join(dir, 'screenshots');
+mkdirSync(shotDir, { recursive: true });
 let failed = 0;
 
 for (const [name, sc] of Object.entries(SCENARIOS)) {
@@ -108,7 +125,7 @@ for (const [name, sc] of Object.entries(SCENARIOS)) {
       await p.waitForSelector('#result:not(.hidden)', { timeout: 60000 });
       const txt = await p.locator('#resultPlayers .s').textContent();
       const secs = Number(txt.replace(/[^\d.]/g, ''));
-      await p.screenshot({ path: `test-results/real-${modelArg}-${name}.png` });
+      await p.screenshot({ path: join(shotDir, `real-${modelArg}-${name}.png`) });
       ok = secs >= 3.5 && secs <= 9.0;
       detail = `耐力有效計時 ${secs} 秒`;
     } else {
@@ -119,7 +136,7 @@ for (const [name, sc] of Object.entries(SCENARIOS)) {
         await p.waitForTimeout(300);
         if (sc.check(seen.at(-1))) break;
       }
-      await p.screenshot({ path: `test-results/real-${modelArg}-${name}.png` });
+      await p.screenshot({ path: join(shotDir, `real-${modelArg}-${name}.png`) });
       const final = seen.at(-1);
       const steps = seen.slice(1).every((s, i) => s.every((v, k) => v - seen[i][k] === 0 || v - seen[i][k] === 1));
       await p.waitForTimeout((sc.settle ?? 3) * 1000);

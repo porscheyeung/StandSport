@@ -981,7 +981,7 @@ function renderDebugPanels(results) {
       rows.push({ cls: '', text: `右可見：膊${pct(12)} 髖${pct(24)} 膝${pct(26)} 踝${pct(28)}` });
     }
     if (r.m?.dbg) {
-      const metrics = Object.entries(r.m.dbg).map(([k, v]) => `${k} ${Number(v).toFixed(0)}`).join(' · ');
+      const metrics = Object.entries(r.m.dbg).map(([k, v]) => `${k} ${Math.round(Number(v)) || 0}`).join(' · ');
       if (metrics) rows.push({ cls: '', text: metrics });
     }
     rows.push({ cls: '', text: `推論：${camera.detectMs.toFixed(0)}ms` });

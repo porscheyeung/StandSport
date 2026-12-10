@@ -292,3 +292,53 @@ test('四種視窗尺寸版面（1440x900、1366x768、390x844、320x640、844x3
     await page.screenshot({ path: `test-results/play-${tag}.png` });
   }
 });
+
+test('除錯骨架面板（A7 重做回歸）：人物框貼近底部時多行文字零重疊、避開 HUD 與提示、全中文狀態並分列左右可見度', async ({ page }) => {
+  for (const [tag, width, height] of [['desktop-1440', 1440, 900], ['mobile-390', 390, 844]]) {
+    await page.setViewportSize({ width, height });
+    await page.goto('/?sim');
+    await page.evaluate(() => {
+      localStorage.setItem('stand-sport:settings:v1', JSON.stringify({ sound: false, debug: true, model: 'full', camera: '' }));
+    });
+    await setupGame(page, { players: 1, ex: 'squat', mode: 'free', level: 'easy' });
+    // Full-body near bottom edge (floor=0.96, s=0.85) + 1 squat so bottom toast "好！" also appears
+    await driveSync(page, [{
+      move: 'squat',
+      segments: [...READY, ...reps(1, 0.35), [0, 0.1]],
+      opts: { cx: 0.5, s: 0.85, floor: 0.96 },
+    }]);
+
+    const panel = page.locator('#debug0');
+    await expect(panel).toBeVisible();
+    const txt = await panel.textContent();
+    expect(txt, `${tag} 應含追蹤中文`).toContain('追蹤：鎖定');
+    expect(txt, `${tag} 應分列左可見`).toContain('左可見：');
+    expect(txt, `${tag} 應分列右可見`).toContain('右可見：');
+    expect(txt, `${tag} 不應出現英文內部狀態`).not.toMatch(/\b(rest|moving|idle|lost|peak|returning)\b/);
+
+    // Verify all rows inside #debug0 stack cleanly without vertical overlap
+    const rowBoxes = await page.locator('#debug0 .dbg-row').evaluateAll((els) =>
+      els.map((el) => {
+        const r = el.getBoundingClientRect();
+        return { top: r.top, bottom: r.bottom, height: r.height };
+      })
+    );
+    expect(rowBoxes.length).toBeGreaterThanOrEqual(5);
+    for (let i = 1; i < rowBoxes.length; i++) {
+      expect(rowBoxes[i].top, `${tag} row ${i} should not overlap row ${i - 1}`).toBeGreaterThanOrEqual(rowBoxes[i - 1].bottom - 1);
+    }
+
+    // Verify #debug0 does not overlap top HUD (#pp0) or bottom toast (#toast0) and stays inside viewport
+    const pBox = await panel.boundingBox();
+    const hudBox = await page.locator('#pp0').boundingBox();
+    const toastBox = await page.locator('#toast0').boundingBox();
+    expect(pBox.y, `${tag} debug panel below HUD`).toBeGreaterThanOrEqual(hudBox.y + hudBox.height - 2);
+    expect(pBox.x + pBox.width, `${tag} debug panel inside viewport right`).toBeLessThanOrEqual(width + 1);
+    if (toastBox && toastBox.height > 0) {
+      expect(pBox.y + pBox.height, `${tag} debug panel above bottom toast`).toBeLessThanOrEqual(toastBox.y + 2);
+    }
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+    expect(overflow, `${tag} debug overflow`).toBe(false);
+    await page.screenshot({ path: `test-results/debug-${tag}.png` });
+  }
+});

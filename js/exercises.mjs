@@ -122,7 +122,9 @@ export const EXERCISES = {
       const c = centers(f);
       const yaw = estimateYawDeg(f, base);
       const k2 = kneeAngle2(f), k3 = kneeAngle3(f);
-      const straight = k2 >= g.straightKnee && upright(c, 25);
+      const front = frontFactor(f, c);
+      const kStraight = k3 != null && front > 0.3 ? Math.min(k2, k3 + 10) : k2;
+      const straight = kStraight >= g.straightKnee && upright(c, 25);
 
       const lifts = [0, 1].map((j) => footAnkleLift(lf, base, j, CONFIG.minVisPlay ?? 0.32));
       const rawLifts = [0, 1].map((j) => {
@@ -146,15 +148,14 @@ export const EXERCISES = {
       }
 
       const anyFootMissing = base.leg != null && (lifts[0] === null || lifts[1] === null);
-      if (straight && !anyFootMissing) sampleStanding(f, base, { slow: base.samples.length >= 25 });
+      if (straight) sampleStanding(f, base, { slow: base.samples.length >= 25 });
       const drop = base.leg ? (c.hip.y - base.hipY) / base.leg : 0;
-      const front = frontFactor(f, c);
       const sSide = Math.max(0, 170 - k2) / (170 - th.knee);
       const sFront = k3 == null ? sSide : Math.max(0, 165 - k3) / (165 - (th.knee + g.knee3Offset));
       const sKnee = front * sFront + (1 - front) * sSide;
       const sDrop = Math.max(0, drop) / th.hipDrop;
       let p = Math.min(sDrop, sKnee / g.kneeLeniency);
-      let rest = k2 >= g.restKnee && drop <= Math.min(g.restDrop, Math.max(0.06, 0.70 * th.hipDrop)) && upright(c, 32);
+      let rest = kStraight >= g.restKnee && drop <= Math.min(g.restDrop, Math.max(0.06, 0.70 * th.hipDrop)) && upright(c, 32);
 
       let footOccCancel = null;
       let footOccTip = null;

@@ -91,6 +91,7 @@ function runRotated(ex, frames, {
   warmupLm = null,
   injectSwaps = true,
   farLegOcclude = false,
+  farLegBriefOcclude = false,
   extraZFn = null,
 } = {}) {
   const pl = createPlayer({ exercise: ex, level });
@@ -120,9 +121,10 @@ function runRotated(ex, frames, {
       else if (idx % 19 === 9) swapPairsList = ARM_LR_PAIRS;
       else if (idx % 23 === 11) swapPairsList = LEG_LR_PAIRS;
     }
+    const briefDrop = farLegBriefOcclude && Math.abs(yawDeg) >= 45 && (idx % 28 === 10 || idx % 28 === 11);
     const pose = projectRotatedPose(fr.lm, {
       yawDeg,
-      farLegOcclude: farLegOcclude && Math.abs(yawDeg) >= 45,
+      farLegOcclude: (farLegOcclude && Math.abs(yawDeg) >= 45) || briefDrop,
       swapPairsList,
       extraZ: extraZFn ? extraZFn(fr, idx) : null,
     });
@@ -152,15 +154,46 @@ function makeSquatJumpSeq(n, opts = {}) {
   return frames;
 }
 
-test('旋轉矩陣 1：深蹲（squat）0°/±20°/±35°/±50° 全部準確 5 下（含遠側遮擋＋標籤對調），反例 0', () => {
+test('旋轉矩陣 1：深蹲（squat）0°/±20°/±35°/±50° 全部準確 5 下（含短暫遠側遮擋＋標籤對調），反例及 50° 遠側腳遮擋抬腳全為 0', () => {
   const seq = timeline('squat', [[0, 0.3], ...reps(5), [0, 0.3]]);
-  for (const yawDeg of ANGLES) {
-    const r = runRotated('squat', seq, { yawDeg, farLegOcclude: true });
-    assert.equal(r.score, 5, `squat yaw=${yawDeg}° 應得 5 下，實得 ${r.score}`);
+  for (const level of ['easy', 'standard', 'strict']) {
+    for (const yawDeg of ANGLES) {
+      const r = runRotated('squat', seq, { yawDeg, level, farLegBriefOcclude: true });
+      assert.equal(r.score, 5, `squat ${level} yaw=${yawDeg}° 應得 5 下，實得 ${r.score}`);
+    }
   }
   // Rotated anti-cheat: lifting knees instead of squatting at +35° -> 0
   const lifts = timeline('kneeL', [[0, 0.3], ...reps(2), [0, 0.1, 'kneeR'], ...reps(2), [0, 0.3]]);
-  assert.equal(runRotated('squat', lifts, { yawDeg: 35 }).score, 0, 'squat +35° 抬腳應為 0');
+  for (const level of ['easy', 'standard']) {
+    assert.equal(runRotated('squat', lifts, { yawDeg: 35, level }).score, 0, `squat ${level} +35° 抬腳應為 0`);
+  }
+
+  // Sol anti-cheat: 50° side-angle squat lifting far foot at bottom (both visible and occluded vis=0.18) -> 0
+  // plus sustained bottom far-foot occlusion without visible grounding evidence -> 0 (conservative)
+  for (const level of ['easy', 'standard', 'strict']) {
+    for (const mode of ['visible_lift', 'occluded_lift_018', 'sustained_occluded_018']) {
+      const pl = createPlayer({ exercise: 'squat', level });
+      let t = 0;
+      for (let i = 0; i < 15; i++) {
+        t += 1 / 30;
+        pl.update([projectRotatedPose(standing(), { yawDeg: 0 })], t, 1, 'ready');
+      }
+      pl.resetForPlay();
+      for (let rep = 0; rep < 4; rep++) {
+        for (let i = 0; i < 36; i++) {
+          t += 1 / 30;
+          const k = i < 12 ? i / 12 : i < 20 ? 1 : Math.max(0, 1 - (i - 20) / 12);
+          const lm = standing({ bend: 48 * k });
+          if (k > 0.7 && mode !== 'sustained_occluded_018') {
+            lm[28].y -= 0.14; lm[30].y -= 0.14; lm[32].y -= 0.14;
+          }
+          const farVis = mode === 'visible_lift' ? 0.65 : (k > 0.55 ? 0.18 : 0.45);
+          pl.update([projectRotatedPose(lm, { yawDeg: 50, farVis })], t, 1, 'play');
+        }
+      }
+      assert.equal(pl.score, 0, `squat 50° ${level} ${mode} 應為 0，實得 ${pl.score}`);
+    }
+  }
 });
 
 test('旋轉矩陣 2：開合跳（jack）0°/±20°/±35°/±50° 全部準確 5 下（含標籤對調），反例 0', () => {
@@ -197,19 +230,28 @@ test('旋轉矩陣 3：站立提腿（knees）0°/±20°/±35°/±50° 全部準
   assert.equal(runRotated('knees', lowSegs, { yawDeg: 35 }).score, 0, 'knees +35° 碎步唔計');
 });
 
-test('旋轉矩陣 4：企立交錯碰膝（cross_crunch）0°/±20°/±35°/±50° 全部準確 4 下且不錯邊，反例 0', () => {
+test('旋轉矩陣 4：企立交錯碰膝（cross_crunch）0°/±20°/±35°/±50° 三級全部準確 4 下且不錯邊，反例 0', () => {
   const seq = timeline('crossCrunchL', [[0, 0.25], ...altReps(2, 'crossCrunchL', 'crossCrunchR', 0.4, 0.4, 1), [0, 0.25]]);
-  for (const yawDeg of ANGLES) {
-    const r = runRotated('cross_crunch', seq, { yawDeg, warmupLm: crossCrunchPose(0) });
-    assert.equal(r.score, 4, `cross_crunch yaw=${yawDeg}° 應得 4 下，實得 ${r.score}`);
-    assert.equal(r.events.filter((e) => e.type === 'wrongSide').length, 0, `cross_crunch yaw=${yawDeg}° 不應因對調誤判錯邊`);
+  for (const level of ['easy', 'standard', 'strict']) {
+    for (const yawDeg of ANGLES) {
+      const r = runRotated('cross_crunch', seq, { yawDeg, level, warmupLm: crossCrunchPose(0) });
+      assert.equal(r.score, 4, `cross_crunch ${level} yaw=${yawDeg}° 應得 4 下，實得 ${r.score}`);
+      assert.equal(r.events.filter((e) => e.type === 'wrongSide').length, 0, `cross_crunch ${level} yaw=${yawDeg}° 不應因對調誤判錯邊`);
+    }
   }
-  // Same-side cheat at +35° -> 0
-  const sameSide = Array.from({ length: 60 }, (_, i) => {
-    const k = i < 20 ? i / 20 : i < 30 ? 1 : Math.max(0, 1 - (i - 30) / 20);
-    return { t: (i + 1) / 30, lm: crossCrunchPose(k, { side: 'l', sameSideCheat: true }) };
-  });
-  assert.equal(runRotated('cross_crunch', sameSide, { yawDeg: 35, warmupLm: crossCrunchPose(0) }).score, 0, 'cross_crunch +35° 同邊唔計');
+  // Same-side & knee-only cheats at +35° on easy & standard -> 0
+  for (const level of ['easy', 'standard']) {
+    const sameSide = Array.from({ length: 60 }, (_, i) => {
+      const k = i < 20 ? i / 20 : i < 30 ? 1 : Math.max(0, 1 - (i - 30) / 20);
+      return { t: (i + 1) / 30, lm: crossCrunchPose(k, { side: 'l', sameSideCheat: true }) };
+    });
+    assert.equal(runRotated('cross_crunch', sameSide, { yawDeg: 35, level, warmupLm: crossCrunchPose(0) }).score, 0, `cross_crunch ${level} +35° 同邊唔計`);
+    const kneeOnly = Array.from({ length: 60 }, (_, i) => {
+      const k = i < 20 ? i / 20 : i < 30 ? 1 : Math.max(0, 1 - (i - 30) / 20);
+      return { t: (i + 1) / 30, lm: crossCrunchPose(k, { side: 'l', kneeOnly: true }) };
+    });
+    assert.equal(runRotated('cross_crunch', kneeOnly, { yawDeg: -35, level, warmupLm: crossCrunchPose(0) }).score, 0, `cross_crunch ${level} -35° 只抬膝唔計`);
+  }
 });
 
 test('旋轉矩陣 5：紮馬撐住（squat_hold）0°/±20°/±35°/±50° 全部準確 ~5 秒（含遠側遮擋），站立反例 0', () => {
@@ -313,5 +355,60 @@ test('過度轉身提示（C5）：側身 >60°（±72°）時需要正面嘅動
     }
     assert.ok(res.m?.ok, `${ex} 72° 側身應保持可辨認以輸出提示`);
     assert.ok(res.m?.turnHint?.includes('請面向鏡頭'), `${ex} 72° 應顯示「請面向鏡頭」，實得 ${res.m?.turnHint}`);
+  }
+});
+
+test('真實 3D 深度（extraZ）旋轉驗證：深蹲髖後膝前、提膝向前、對角出拳向前於 easy/standard 及 0°/±35°/±50° 均準確', () => {
+  // True 3D frontal squat: knees bend forward along -z (not sideways +x), hips shift back along +z
+  const squatSeq = timeline('squat', [[0, 0.25], ...reps(4), [0, 0.25]]).map((fr) => {
+    const lm = fr.lm.map((p) => ({ ...p }));
+    // Keep knees aligned with hip/ankle in frontal X so all flexion lives in true 3D depth Z
+    lm[25].x = (lm[23].x + lm[27].x) / 2;
+    lm[26].x = (lm[24].x + lm[28].x) / 2;
+    return { ...fr, lm };
+  });
+  const squatZ = (fr) => {
+    const rad = (48 * fr.k * Math.PI) / 180;
+    const kneeFwd = 0.19 * Math.sin(rad);
+    return {
+      23: 0.05 * fr.k, 24: 0.05 * fr.k, // hips shift slightly back (+z)
+      25: -kneeFwd, 26: -kneeFwd,       // knees drive forward (-z)
+    };
+  };
+  for (const level of ['easy', 'standard']) {
+    for (const yawDeg of [0, 35, -35, 50, -50]) {
+      const r = runRotated('squat', squatSeq, { yawDeg, level, extraZFn: squatZ });
+      assert.equal(r.score, 4, `3D-Z squat ${level} yaw=${yawDeg}° 應得 4 下，實得 ${r.score}`);
+    }
+  }
+
+  const kneeSeq = timeline('kneeL', [[0, 0.25], ...altReps(3, 'kneeL', 'kneeR', 0.25, 0.25, 1), [0, 0.25]]);
+  const kneeZ = (fr) => {
+    const lUp = fr.lm[25].y < fr.lm[26].y - 0.03;
+    const rUp = fr.lm[26].y < fr.lm[25].y - 0.03;
+    if (lUp) return { 25: -0.14 * fr.k, 27: -0.05 * fr.k };
+    if (rUp) return { 26: -0.14 * fr.k, 28: -0.05 * fr.k };
+    return null;
+  };
+  for (const level of ['easy', 'standard']) {
+    for (const yawDeg of [0, 35, -35, 50, -50]) {
+      const r = runRotated('knees', kneeSeq, { yawDeg, level, extraZFn: kneeZ });
+      assert.equal(r.score, 6, `3D-Z knees ${level} yaw=${yawDeg}° 應得 6 下，實得 ${r.score}`);
+    }
+  }
+
+  const punchSeq = timeline('crossPunchL', [[0, 0.25], ...altReps(2, 'crossPunchL', 'crossPunchR', 0.35, 0.35, 1), [0, 0.25]]);
+  const punchZ = (fr) => {
+    const lOut = Math.abs(fr.lm[15].x - fr.lm[11].x) > Math.abs(fr.lm[16].x - fr.lm[12].x) + 0.03;
+    const rOut = Math.abs(fr.lm[16].x - fr.lm[12].x) > Math.abs(fr.lm[15].x - fr.lm[11].x) + 0.03;
+    if (lOut) return { 13: -0.05 * fr.k, 15: -0.10 * fr.k };
+    if (rOut) return { 14: -0.05 * fr.k, 16: -0.10 * fr.k };
+    return null;
+  };
+  for (const level of ['easy', 'standard']) {
+    for (const yawDeg of [0, 35, -35, 50, -50]) {
+      const r = runRotated('cross_punch', punchSeq, { yawDeg, level, warmupLm: crossPunchPose(0), extraZFn: punchZ });
+      assert.equal(r.score, 4, `3D-Z cross_punch ${level} yaw=${yawDeg}° 應得 4 下，實得 ${r.score}`);
+    }
   }
 });

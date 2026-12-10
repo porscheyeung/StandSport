@@ -37,7 +37,7 @@ function readFootTriplet(f, s) {
   const res = {};
   for (const k of ['ankle', 'heel', 'foot']) {
     const i = s[k];
-    if (seen(f, i, 0.45)) res[k] = { x: f.p[i].x, y: f.p[i].y };
+    if (!f.p[i]?.imputed && seen(f, i, 0.34)) res[k] = { x: f.p[i].x, y: f.p[i].y };
   }
   return res;
 }
@@ -150,7 +150,7 @@ export function footAir(f, base, sideIdx) {
 // or null when ankle data is occluded / unreliable so callers never confuse occlusion with grounded (0).
 export function footAnkleLift(f, base, sideIdx, minVis = 0.32) {
   const s = SIDE_LIST[sideIdx];
-  const ref = base.feet?.[sideIdx]?.ankle;
+  const ref = base.feet?.[sideIdx]?.ankle ?? base.feet?.[1 - sideIdx]?.ankle;
   const leg = base.leg;
   if (!ref || !leg || f.p[s.ankle]?.imputed || !seen(f, s.ankle, minVis)) return null;
   return Math.max(0, (ref.y - f.p[s.ankle].y) / leg);
